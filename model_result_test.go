@@ -18,10 +18,28 @@ type fakeSender struct {
 func (f *fakeSender) SendResponse(ctx context.Context, req components.ResponsesRequest, metadata *components.MetadataLevel, opts ...operations.Option) (*operations.CreateResponsesResponse, error) {
 	f.calls++
 	f.requests = append(f.requests, req)
-	if f.calls > len(f.responses) {
-		return f.responses[len(f.responses)-1], nil
+	res := f.responses[len(f.responses)-1]
+	if f.calls <= len(f.responses) {
+		res = f.responses[f.calls-1]
 	}
-	return f.responses[f.calls-1], nil
+	return withDefaultCompletedStatus(res), nil
+}
+
+// withDefaultCompletedStatus fills in status "completed" on a non-streaming
+// fake response that left it unset. Real Responses traffic always carries a
+// status, and only a completed response's function calls are executed
+// (upstream #177), so a hand-built fake with an empty status would otherwise
+// silently stop exercising the tool loop. Fakes that need a non-completed
+// status set it explicitly.
+func withDefaultCompletedStatus(res *operations.CreateResponsesResponse) *operations.CreateResponsesResponse {
+	if res == nil || res.OpenResponsesResult == nil || res.OpenResponsesResult.Status != "" {
+		return res
+	}
+	copied := *res
+	resp := *res.OpenResponsesResult
+	resp.Status = components.OpenAIResponsesResponseStatusCompleted
+	copied.OpenResponsesResult = &resp
+	return &copied
 }
 
 func TestModelResultConsumesResponseAndReplaysStreams(t *testing.T) {
