@@ -9,6 +9,12 @@ import (
 	"github.com/OpenRouterTeam/go-sdk/optionalnullable"
 )
 
+// ClaudeMessageInputItem is an input item emitted by FromClaudeMessages
+// (upstream ClaudeMessageInputItem): a user/assistant message, a
+// function_call, or a function_call_output, expressed as the SDK input-item
+// union.
+type ClaudeMessageInputItem = components.InputsUnion1
+
 // ClaudeUsage mirrors the Anthropic Claude message usage shape (distinct from
 // the OpenRouter SDK usage type). Field names match upstream
 // stream-transformers.ts convertToClaudeMessage.

@@ -19,8 +19,29 @@ const (
 )
 
 type ToolApprovalCheck func(context.Context, ParsedToolCall, TurnContext) (bool, error)
-type ToModelOutputFunction func(any) (any, error)
-type ToModelOutputResult struct{ Output any }
+
+// ToModelOutputTypeContent is the only ToModelOutputResult type upstream
+// defines: the value replaces the tool output sent to the model.
+const ToModelOutputTypeContent = "content"
+
+// ToModelOutputParams is what a ToolConfig.ToModelOutput mapper receives:
+// the successful execution output and the decoded input the tool ran on.
+type ToModelOutputParams[In any] struct {
+	Output any
+	Input  In
+}
+
+// ToModelOutputResult is a mapper's model-facing replacement output. Type
+// should be ToModelOutputTypeContent ("" is accepted as shorthand); Value is
+// sent as the function_call_output content array.
+type ToModelOutputResult struct {
+	Type  string
+	Value []ToolOutputContentItem
+}
+
+// ToModelOutputFunction is the untyped mapper signature (input decoded as a
+// JSON object) for tools that are not built with NewTool.
+type ToModelOutputFunction func(context.Context, ToModelOutputParams[map[string]any]) (*ToModelOutputResult, error)
 
 type Tool interface {
 	ToolName() string
@@ -127,6 +148,11 @@ type ParsedToolCall struct {
 	Name      string
 	Arguments any
 	RawArgs   string
+	// PreToolUseApplied marks a persisted pending call whose PreToolUse hook
+	// already ran (and whose Arguments are the hook's effective input), so a
+	// resume does not apply the hook a second time. Additive: legacy state
+	// without the marker re-runs PreToolUse on resume (upstream #94).
+	PreToolUseApplied bool `json:",omitempty"`
 }
 
 type TypedToolCall = ParsedToolCall
@@ -140,7 +166,9 @@ type ToolExecutionResult struct {
 	Source ToolSource
 	Output any
 	Error  error
-	Events []any
+	// InputInvalid reports that the call never reached the tool body
+	// because its arguments failed to decode or validate.
+	InputInvalid bool
 }
 
 type ToolExecutionResultUnion = ToolExecutionResult
@@ -222,6 +250,13 @@ type ConversationState struct {
 	Status             ConversationStatus
 	CreatedAt          int64
 	UpdatedAt          int64
+	// ConsumedForcedToolChoiceKey records that a forced caller ToolChoice
+	// (required, a specific tool, or allowed_tools mode=required) already
+	// produced a tool call in this logical run, so follow-up turns —
+	// including ones resumed after an approval/HITL/client-tool pause — send
+	// the relaxed choice instead (upstream DEV-785 / #100). Cleared when the
+	// run completes. Additive within version 1.
+	ConsumedForcedToolChoiceKey *string `json:",omitempty"`
 }
 
 type StateAccessor interface {

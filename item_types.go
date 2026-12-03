@@ -48,6 +48,18 @@ type UserMessageItem = components.EasyInputMessage
 type DeveloperMessageItem = components.EasyInputMessage
 type SystemMessageItem = components.EasyInputMessage
 type NewUserMessageItem = components.EasyInputMessage
+
+// NewSystemMessageItem is a new (id-less) system message for input.
+type NewSystemMessageItem = components.EasyInputMessage
+
+// NewAssistantMessageItem is a new (id-less) assistant message for input —
+// caller-supplied history such as FromChatMessages / FromClaudeMessages
+// output. Distinct from AssistantMessageItem (= OutputMessageItem), which is
+// what the model produces.
+type NewAssistantMessageItem = components.EasyInputMessage
+
+// NewDeveloperMessageItem is a new (id-less) developer message for input.
+type NewDeveloperMessageItem = components.EasyInputMessage
 type ErrorItem = components.ErrorEvent
 type FunctionProgressItem = ToolPreliminaryResultEvent
 type FunctionResultItem = ToolResultEvent

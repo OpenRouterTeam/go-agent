@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
@@ -14,12 +15,26 @@ import (
 
 var ErrReservedToolName = errors.New("tool name 'shared' is reserved")
 
+// ErrWireInputSchemaNotManual is returned by NewTool when WireInputSchema is
+// set on a tool that executes locally. Upstream only accepts
+// `wireInputSchema` on manual (`execute: false`) tools (it is a type error
+// elsewhere); MCP-wrapped tools supply it through MarkMcpWithOptions instead.
+var ErrWireInputSchemaNotManual = errors.New("wireInputSchema is only supported on manual tools (no Execute/Generate/OnToolCalled)")
+
 type ToolConfig[In any] struct {
-	Name               string
-	Description        string
-	InputSchema        map[string]any
-	OutputSchema       map[string]any
-	EventSchema        map[string]any
+	Name         string
+	Description  string
+	InputSchema  map[string]any
+	OutputSchema map[string]any
+	EventSchema  map[string]any
+	// WireInputSchema is a caller-owned JSON Schema serialized to the model
+	// verbatim (sanitized of `~`-prefixed keys, never mutated) instead of the
+	// schema derived from In / InputSchema, which still validates the call.
+	// Manual tools only (upstream #118).
+	WireInputSchema map[string]any
+	// Strict is forwarded as the function tool's `strict` flag. nil sends
+	// `strict: null` (provider default), matching upstream #99.
+	Strict             *bool
 	Execute            func(context.Context, In, ToolExecuteContext) (any, error)
 	Generate           func(context.Context, In, ToolExecuteContext, func(any) error) (any, error)
 	Manual             bool
@@ -27,6 +42,17 @@ type ToolConfig[In any] struct {
 	Approval           ToolApprovalCheck
 	OnToolCalled       func(context.Context, In, ToolExecuteContext) (any, bool, error)
 	OnResponseReceived func(context.Context, any, ToolExecuteContext) (any, error)
+	// ToModelOutput maps a successful execution's output to model-facing
+	// content. It receives the decoded input (the same value Execute got)
+	// and runs on every result path, including the approval-resume path
+	// (upstream #155). A nil result (or one whose Type is not "content")
+	// sends the JSON-encoded output unchanged.
+	ToModelOutput func(context.Context, ToModelOutputParams[In]) (*ToModelOutputResult, error)
+	// NextTurnParams lets a successful call change request parameters for
+	// the next turn (upstream nextTurnParams, incl. ToolChoice from #114).
+	// Only calls whose tool body ran and returned without error contribute,
+	// and they receive the input the tool actually ran on (upstream #153).
+	NextTurnParams *NextTurnParamsFunctions[In]
 }
 
 type TypedTool[In any] struct {
@@ -42,6 +68,9 @@ func NewTool[In any](config ToolConfig[In]) (*TypedTool[In], error) {
 		return nil, errors.New("tool name is required")
 	}
 	t := &TypedTool[In]{config: config}
+	if config.WireInputSchema != nil && t.ToolType() != ToolTypeManual {
+		return nil, ErrWireInputSchemaNotManual
+	}
 	if config.InputSchema != nil {
 		t.schema = copyMap(config.InputSchema)
 	} else {
@@ -97,29 +126,125 @@ func (t *TypedTool[In]) HandleResponseReceived(ctx context.Context, output any, 
 }
 
 func (t *TypedTool[In]) ToAPITool() components.ResponsesRequestToolUnion {
+	return functionAPITool(t.config.Name, t.config.Description, t.config.Strict, t.WireInputSchema(), t.InputSchema())
+}
+
+// WireInputSchema returns the caller-owned schema serialized to the model in
+// place of InputSchema, sanitized and copied, or nil when none was supplied.
+func (t *TypedTool[In]) WireInputSchema() map[string]any {
+	if t.config.WireInputSchema == nil {
+		return nil
+	}
+	return SanitizeSchema(t.config.WireInputSchema)
+}
+
+// Strict reports the tool's configured `strict` flag (nil = unset).
+func (t *TypedTool[In]) Strict() *bool { return t.config.Strict }
+
+// functionAPITool builds the wire function-tool definition shared by
+// TypedTool and MCP-branded tools: `strict` passes through (nil -> null,
+// upstream #99) and a wire schema, when present, replaces the derived one.
+func functionAPITool(name, description string, strict *bool, wire, derived map[string]any) components.ResponsesRequestToolUnion {
+	params := derived
+	if wire != nil {
+		params = wire
+	}
 	fn := components.ResponsesRequestToolFunction{
-		Name:       t.config.Name,
-		Parameters: t.InputSchema(),
+		Name:       name,
+		Parameters: params,
 		Type:       components.ResponsesRequestTypeFunction,
 	}
-	if t.config.Description != "" {
-		fn.Description = optionalnullable.From(openrouter.String(t.config.Description))
+	if description != "" {
+		fn.Description = optionalnullable.From(openrouter.String(description))
 	}
-	strict := true
-	fn.Strict = optionalnullable.From(&strict)
+	if strict != nil {
+		v := *strict
+		fn.Strict = optionalnullable.From(&v)
+	} else {
+		fn.Strict = optionalnullable.From[bool](nil)
+	}
 	return components.CreateResponsesRequestToolUnionFunction(fn)
 }
 
-func (t *TypedTool[In]) Execute(ctx context.Context, raw json.RawMessage, execCtx ToolExecuteContext) (ToolExecutionResult, error) {
+// decodeInput decodes raw arguments into In and validates them against the
+// tool schema — the same parse Execute performs before running the body.
+func (t *TypedTool[In]) decodeInput(raw json.RawMessage) (In, error) {
 	var input In
 	if len(raw) == 0 || string(raw) == "null" {
 		raw = []byte("{}")
 	}
 	if err := json.Unmarshal(raw, &input); err != nil {
-		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: err}, nil
+		return input, err
 	}
 	if err := ValidateAgainstSchema(raw, t.schema); err != nil {
-		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: err}, nil
+		return input, err
+	}
+	return input, nil
+}
+
+// ParseToolInput decodes raw call arguments the way Execute will and returns
+// them re-encoded as a JSON object, so lifecycle hooks and approval checks
+// inspect the same normalized value the tool body receives (upstream #179 /
+// #94). ok is false when the arguments do not decode or validate, or do not
+// form an object; callers then fall back to the raw arguments.
+func (t *TypedTool[In]) ParseToolInput(raw json.RawMessage) (map[string]any, bool) {
+	input, err := t.decodeInput(raw)
+	if err != nil {
+		return nil, false
+	}
+	b, err := json.Marshal(input)
+	if err != nil {
+		return nil, false
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// MapModelOutput applies the configured ToModelOutput mapper to a successful
+// execution's output. ok is false when the tool has no mapper or the mapper
+// did not return content; the caller then sends the output unchanged.
+func (t *TypedTool[In]) MapModelOutput(ctx context.Context, raw json.RawMessage, output any) ([]ToolOutputContentItem, bool, error) {
+	if t.config.ToModelOutput == nil {
+		return nil, false, nil
+	}
+	input, err := t.decodeInput(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("toModelOutput input for %q: %w", t.config.Name, err)
+	}
+	res, err := t.config.ToModelOutput(ctx, ToModelOutputParams[In]{Output: output, Input: input})
+	if err != nil {
+		return nil, false, err
+	}
+	if res == nil || (res.Type != "" && res.Type != ToModelOutputTypeContent) {
+		return nil, false, nil
+	}
+	return res.Value, true, nil
+}
+
+// ApplyNextTurnParams runs this tool's NextTurnParams functions for one
+// successful call, composing into working (later tools see earlier
+// changes) and recording each produced key in update.
+func (t *TypedTool[In]) ApplyNextTurnParams(ctx context.Context, raw json.RawMessage, working *NextTurnParamsContext, update *NextTurnParamsUpdate) error {
+	if t.config.NextTurnParams == nil {
+		return nil
+	}
+	input, err := t.decodeInput(raw)
+	if err != nil {
+		return fmt.Errorf("nextTurnParams input for %q: %w", t.config.Name, err)
+	}
+	return t.config.NextTurnParams.apply(ctx, input, working, update)
+}
+
+// HasNextTurnParams reports whether the tool declares NextTurnParams.
+func (t *TypedTool[In]) HasNextTurnParams() bool { return t.config.NextTurnParams != nil }
+
+func (t *TypedTool[In]) Execute(ctx context.Context, raw json.RawMessage, execCtx ToolExecuteContext) (ToolExecutionResult, error) {
+	input, err := t.decodeInput(raw)
+	if err != nil {
+		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: err, InputInvalid: true}, nil
 	}
 	if t.config.OnToolCalled != nil {
 		out, proceed, err := t.config.OnToolCalled(ctx, input, execCtx)
@@ -135,24 +260,25 @@ func (t *TypedTool[In]) Execute(ctx context.Context, raw json.RawMessage, execCt
 		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out}, nil
 	}
 	if t.config.Generate != nil {
-		var events []any
+		// Yields are broadcast live through execCtx.Emit and never
+		// accumulated on the result (upstream 1.0.0 / #110): a long-running
+		// generator no longer grows an unbounded preliminary-results slice.
 		out, err := t.config.Generate(ctx, input, execCtx, func(v any) error {
 			if err := validateAny(v, t.config.EventSchema); err != nil {
 				return err
 			}
-			events = append(events, v)
 			if execCtx.Emit != nil {
 				execCtx.Emit(v)
 			}
 			return nil
 		})
 		if err != nil {
-			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Events: events, Error: err}, nil
+			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: err}, nil
 		}
 		if err := t.validateOutput(out); err != nil {
-			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out, Events: events, Error: err}, nil
+			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out, Error: err}, nil
 		}
-		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out, Events: events}, nil
+		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out}, nil
 	}
 	if t.config.Execute == nil {
 		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: ErrManualTool}, nil
