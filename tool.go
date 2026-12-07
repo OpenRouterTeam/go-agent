@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
@@ -27,6 +28,38 @@ type ToolConfig[In any] struct {
 	Approval           ToolApprovalCheck
 	OnToolCalled       func(context.Context, In, ToolExecuteContext) (any, bool, error)
 	OnResponseReceived func(context.Context, any, ToolExecuteContext) (any, error)
+	// Strict is passed through to the wire function-tool definition's
+	// `strict` field so providers can enforce structured-outputs-style
+	// schema adherence on tool-call arguments. nil leaves `strict` unset
+	// (upstream sends `strict: null`), matching upstream's default (#99).
+	// OpenAI-style strict schemas require every object property to be listed
+	// in `required`.
+	Strict *bool
+	// WireInputSchema, when set, is sent to the model verbatim (with
+	// `~`-prefixed keys stripped) as the tool's `parameters`, instead of the
+	// schema derived from In / InputSchema. Validation of call arguments
+	// still uses the derived schema. The caller's map is never mutated
+	// (upstream `wireInputSchema`, #118/#146).
+	WireInputSchema map[string]any
+	// NextTurnParams computes request parameters for the next turn from the
+	// input this call ran on (including a PreToolUse mutation). Keys are the
+	// NextTurnParam* constants (input, toolChoice, model, models,
+	// temperature, maxOutputTokens, topP, topK, instructions); see
+	// ApplyNextTurnParamsToRequest for the accepted value types. Functions
+	// run only for calls whose tool body ran and returned without error —
+	// never for a call blocked by PreToolUse, denied, rejected, failing input
+	// validation, or erroring (upstream #114, #153). Keys run in sorted
+	// order; each sees the working request including earlier results. A
+	// returned toolChoice changes which tools the model may call next
+	// without touching the tools array (so the prompt-cache prefix survives).
+	NextTurnParams map[string]func(context.Context, In, NextTurnParamsContext) (any, error)
+	// ToModelOutput maps a successful result to the content sent to the
+	// model as the call's function_call_output, instead of the JSON-encoded
+	// result. It receives the decoded input the tool body received and runs
+	// on every result path, including approval resumes (upstream #155).
+	// Returning nil sends the result unchanged. ToolStream events still
+	// carry the raw result.
+	ToModelOutput func(context.Context, In, any) ([]ToolOutputContentItem, error)
 }
 
 type TypedTool[In any] struct {
@@ -42,6 +75,9 @@ func NewTool[In any](config ToolConfig[In]) (*TypedTool[In], error) {
 		return nil, errors.New("tool name is required")
 	}
 	t := &TypedTool[In]{config: config}
+	if config.WireInputSchema != nil {
+		t.config.WireInputSchema = SanitizeSchema(config.WireInputSchema)
+	}
 	if config.InputSchema != nil {
 		t.schema = copyMap(config.InputSchema)
 	} else {
@@ -97,16 +133,25 @@ func (t *TypedTool[In]) HandleResponseReceived(ctx context.Context, output any, 
 }
 
 func (t *TypedTool[In]) ToAPITool() components.ResponsesRequestToolUnion {
+	parameters := t.InputSchema()
+	if t.config.WireInputSchema != nil {
+		parameters = copyMap(t.config.WireInputSchema)
+	}
 	fn := components.ResponsesRequestToolFunction{
 		Name:       t.config.Name,
-		Parameters: t.InputSchema(),
+		Parameters: parameters,
 		Type:       components.ResponsesRequestTypeFunction,
 	}
 	if t.config.Description != "" {
 		fn.Description = optionalnullable.From(openrouter.String(t.config.Description))
 	}
-	strict := true
-	fn.Strict = optionalnullable.From(&strict)
+	if t.config.Strict != nil {
+		strict := *t.config.Strict
+		fn.Strict = optionalnullable.From(&strict)
+	} else {
+		// Upstream sends `strict: null` when unset.
+		fn.Strict = optionalnullable.From[bool](nil)
+	}
 	return components.CreateResponsesRequestToolUnionFunction(fn)
 }
 
@@ -135,24 +180,24 @@ func (t *TypedTool[In]) Execute(ctx context.Context, raw json.RawMessage, execCt
 		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out}, nil
 	}
 	if t.config.Generate != nil {
-		var events []any
+		// Yields are broadcast live and never accumulated: a long-running
+		// generator must not retain its whole yield history (upstream #110).
 		out, err := t.config.Generate(ctx, input, execCtx, func(v any) error {
 			if err := validateAny(v, t.config.EventSchema); err != nil {
 				return err
 			}
-			events = append(events, v)
 			if execCtx.Emit != nil {
 				execCtx.Emit(v)
 			}
 			return nil
 		})
 		if err != nil {
-			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Events: events, Error: err}, nil
+			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: err}, nil
 		}
 		if err := t.validateOutput(out); err != nil {
-			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out, Events: events, Error: err}, nil
+			return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out, Error: err}, nil
 		}
-		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out, Events: events}, nil
+		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Output: out}, nil
 	}
 	if t.config.Execute == nil {
 		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: t.config.Name, Error: ErrManualTool}, nil
@@ -168,6 +213,96 @@ func (t *TypedTool[In]) Execute(ctx context.Context, raw json.RawMessage, execCt
 }
 
 func (t *TypedTool[In]) validateOutput(out any) error { return validateAny(out, t.config.OutputSchema) }
+
+// parseToolInput decodes raw call arguments exactly the way Execute does —
+// into In, validated against the tool's input schema — and returns that
+// value in its JSON object form. This is the Go analogue of upstream running
+// arguments through the Zod inputSchema: lifecycle hooks and approval
+// predicates inspect the same value the tool body receives (upstream #94,
+// #179). ok is false when the arguments do not parse/validate, or when the
+// parsed value is not a JSON object.
+func (t *TypedTool[In]) parseToolInput(raw json.RawMessage) (map[string]any, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = []byte("{}")
+	}
+	var input In
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return nil, false
+	}
+	if err := ValidateAgainstSchema(raw, t.schema); err != nil {
+		return nil, false
+	}
+	b, err := json.Marshal(input)
+	if err != nil {
+		return nil, false
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// decodeInput decodes a call's arguments into In exactly as Execute does.
+func (t *TypedTool[In]) decodeInput(call ParsedToolCall) (In, error) {
+	var input In
+	raw, err := callRawArgs(call)
+	if err != nil {
+		return input, err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = []byte("{}")
+	}
+	err = json.Unmarshal(raw, &input)
+	return input, err
+}
+
+func (t *TypedTool[In]) hasNextTurnParams() bool { return len(t.config.NextTurnParams) > 0 }
+
+func (t *TypedTool[In]) computeNextTurnParams(ctx context.Context, call ParsedToolCall, result ToolExecutionResult, working components.ResponsesRequest) (components.ResponsesRequest, map[string]any, error) {
+	if len(t.config.NextTurnParams) == 0 {
+		return working, nil, nil
+	}
+	input, err := t.decodeInput(call)
+	if err != nil {
+		return working, nil, fmt.Errorf("nextTurnParams for %s: %w", t.config.Name, err)
+	}
+	funcs := NextTurnParamsFunctions{}
+	for key, fn := range t.config.NextTurnParams {
+		fn := fn
+		funcs[key] = func(ctx context.Context, nt NextTurnParamsContext) (any, error) { return fn(ctx, input, nt) }
+	}
+	computed, err := ExecuteNextTurnParamsFunctions(ctx, funcs, NextTurnParamsContext{ToolCall: call, Result: result, Request: working})
+	if err != nil {
+		return working, nil, fmt.Errorf("nextTurnParams for %s: %w", t.config.Name, err)
+	}
+	return ApplyNextTurnParamsToRequest(working, computed), computed, nil
+}
+
+// mapModelOutput applies ToModelOutput to a successful result. ok is false
+// when the tool has no mapper or the mapper returned nil content.
+func (t *TypedTool[In]) mapModelOutput(ctx context.Context, call ParsedToolCall, output any) ([]ToolOutputContentItem, bool, error) {
+	if t.config.ToModelOutput == nil {
+		return nil, false, nil
+	}
+	input, err := t.decodeInput(call)
+	if err != nil {
+		return nil, false, fmt.Errorf("toModelOutput for %s: %w", t.config.Name, err)
+	}
+	content, err := t.config.ToModelOutput(ctx, input, output)
+	if err != nil {
+		return nil, false, fmt.Errorf("toModelOutput for %s: %w", t.config.Name, err)
+	}
+	if content == nil {
+		return nil, false, nil
+	}
+	return content, true, nil
+}
+
+// hasApprovalPredicate reports whether the tool's approval decision depends
+// on its input (a function-valued requireApproval upstream), as opposed to
+// the static RequireApproval flag.
+func (t *TypedTool[In]) hasApprovalPredicate() bool { return t.config.Approval != nil }
 
 func validateAny(v any, schema map[string]any) error {
 	if len(schema) == 0 {
@@ -264,6 +399,41 @@ func (b mcpBrand) Execute(ctx context.Context, raw json.RawMessage, execCtx Tool
 		return ToolExecutionResult{CallID: execCtx.ToolCall.CallID, Name: b.Tool.ToolName(), Error: ErrManualTool}, nil
 	}
 	return exec.Execute(ctx, raw, execCtx)
+}
+
+func (b mcpBrand) parseToolInput(raw json.RawMessage) (map[string]any, bool) {
+	if p, ok := b.Tool.(toolInputParser); ok {
+		return p.parseToolInput(raw)
+	}
+	return decodeObjectArgs(raw)
+}
+
+func (b mcpBrand) hasApprovalPredicate() bool {
+	if p, ok := b.Tool.(approvalPredicateTool); ok {
+		return p.hasApprovalPredicate()
+	}
+	return false
+}
+
+func (b mcpBrand) hasNextTurnParams() bool {
+	if nt, ok := b.Tool.(nextTurnParamsTool); ok {
+		return nt.hasNextTurnParams()
+	}
+	return false
+}
+
+func (b mcpBrand) computeNextTurnParams(ctx context.Context, call ParsedToolCall, result ToolExecutionResult, working components.ResponsesRequest) (components.ResponsesRequest, map[string]any, error) {
+	if nt, ok := b.Tool.(nextTurnParamsTool); ok {
+		return nt.computeNextTurnParams(ctx, call, result, working)
+	}
+	return working, nil, nil
+}
+
+func (b mcpBrand) mapModelOutput(ctx context.Context, call ParsedToolCall, output any) ([]ToolOutputContentItem, bool, error) {
+	if mo, ok := b.Tool.(modelOutputMapper); ok {
+		return mo.mapModelOutput(ctx, call, output)
+	}
+	return nil, false, nil
 }
 
 // mcpMarked is implemented only by mcpBrand; IsMcpTool structurally checks

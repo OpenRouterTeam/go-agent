@@ -1,12 +1,160 @@
 # go-agent Changelog
 
-## Unreleased
+## Unreleased — partial sync toward `@openrouter/agent@1.3.1`
+
+This release ports the tool-loop safety fixes and smaller API additions from
+`@openrouter/agent` 0.9.0 through 1.3.1. It is **not** full 1.3.1 parity: the
+large new upstream features listed under "Not yet ported" are absent.
+
+Behavior changes and fixes:
+
+- Tool calls only run from a response whose status is `completed`. A response
+  cut off at `max_output_tokens`, stopped by a content filter, failed,
+  cancelled, still in progress, or with an unknown status is returned to you
+  unchanged (with `IncompleteDetails`), and no further request is sent on the
+  same budget. A streamed `response.incomplete` event now ends the turn like
+  `response.completed`, and `response.failed` surfaces as an error.
+  `ToolCallsStream` still reports every call the model emitted.
+  `ExtractToolCallsFromResponse` returns nothing for a non-completed response;
+  `ResponseHasToolCalls` is new.
+- `CallModel` returns an error wrapping `ErrDuplicateToolName` when two client
+  tools share a name (server tools are exempt). Calls are dispatched by name,
+  so a duplicate could previously receive a call meant for the other tool.
+- `ApproveToolCalls` / `RejectToolCalls` are de-duplicated, and an ID in both
+  lists makes `CallModel` return an error wrapping
+  `ErrConflictingApprovalDecision` before anything runs.
+- Resuming an `awaiting_approval` conversation without any decision now keeps
+  it paused: no request is sent, the supplied `Input` is neither sent nor
+  saved, and `Text`, `Response`, `ToolCalls`, and every stream consumer return
+  a `*ConversationPausedError` (status, up to 10 pending IDs, and whether input
+  was dropped). `awaiting_hitl` behaves the same unless `Input` carries a
+  `function_call_output` for a pending call. `RequiresApproval`,
+  `PendingToolCalls`, and `State` keep working. The same error is returned
+  when a resume decides only some pending calls. Previously such a call sent a
+  fresh model request and advanced the conversation past undecided calls.
+- When a resume decides only some pending calls, the results of the decided
+  calls are now kept in state and sent with the next resume (previously they
+  were dropped).
+- Approval predicates (`ToolConfig.Approval`, `CallModelInput.Approval`) now
+  receive the arguments decoded the way the tool body receives them. A
+  tool-level predicate fails closed (approval required) when the arguments do
+  not decode; a call-level check gets the raw call in that case.
+- `PreToolUse` now runs while a call is being gated, before it can execute, so
+  a hook cannot rewrite approved arguments into a call that would have needed
+  approval: a mutated input is validated (invalid input blocks the call and
+  fires `PostToolUseFailure`) and re-checked against input-dependent approval,
+  and a call that then needs approval pauses with its mutated arguments and
+  `ParsedToolCall.PreToolUseApplied` set so the resume does not run the hook
+  again. Calls without the marker (older saved state, or calls that paused
+  before the hook ran) run `PreToolUse` on resume.
+- The forced final-response turn (stop condition hit while the model still
+  calls tools) now applies the approval gate: an approval-required call pauses
+  instead of running unguarded, and `PermissionRequest` deny still applies.
+- With `AllowFinalResponse: false` and a stop condition already met on the
+  first response, an approval-gated call still pauses the run, but its
+  auto-approved siblings are no longer executed; they are saved as
+  "Tool execution skipped: stop condition met" results.
+- Lifecycle hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
+  `PermissionRequest`) see the decoded tool input (for a struct input, its
+  JSON form — fields absent on the wire appear with their zero values), falling
+  back to the raw arguments when they do not decode so a hook can repair them.
+- `UserPromptSubmit` now handles structured user messages: content arrays see
+  all text blocks joined with a newline; a mutation replaces the first text
+  block, drops the other text blocks, and keeps images/files/audio/video (or
+  appends an `input_text` block when there was none).
+- A `PreToolUse` or `UserPromptSubmit` chain that is aborted
+  (`AbortInflight`, async timeout) before every handler ran now reports
+  `Blocked`, so a guard that never ran cannot be skipped into an approval.
+- A forced `ToolChoice` (`required`, a specific tool, or `allowed_tools` with
+  mode `required`) relaxes to `auto` (keeping the `allowed_tools` set) once it
+  has produced a tool call, so the model can write a final answer instead of
+  being forced to call tools until the step budget runs out. This persists
+  across approval/HITL/client-tool resumes via the additive
+  `ConversationState.ConsumedForcedToolChoiceKey` and resets when the run
+  completes.
+- `TurnContext.ToolCall` is now set to the executed call on every execution
+  path, so `Execute` / `OnToolCalled` can see the function call they answer.
+- Generator tools no longer accumulate their yields: events are still emitted
+  live, but `ToolExecutionResult.Events` is now always nil (deprecated).
+- A HITL tool that pauses no longer drops the rest of its round: the other
+  calls in the same response still run and their outputs are saved before the
+  run pauses with `awaiting_hitl` (only the paused HITL calls are pending), so
+  the resumed request pairs every `function_call` with an output. Previously
+  calls listed after the paused HITL call were never run nor answered.
+- After resuming an `awaiting_client_tools` conversation (supplying the
+  client-executed outputs as input), the stale pending calls are cleared once
+  the resumed request produces a response, instead of lingering in
+  `PendingToolCalls` after the run completes.
+- `FromChatMessages` no longer emits an empty assistant message when an
+  assistant message with no content carries tool calls (the `function_call`
+  items replace it), and its `function_call` items are marked `completed`.
+- **Compatibility:** function tools no longer send `strict: true` by default.
+  `strict` is now sent as `null` unless you set the new `ToolConfig.Strict`,
+  matching the TypeScript SDK. Set `Strict: &true` to restore the previous wire shape.
+
+New API:
+
+- `ModelResult.Usage(ctx)` returns `SessionUsageTotals` summed across every
+  model call of the run (initial, tool rounds, final turn, retry, resume),
+  accumulated even without hooks. It waits for the run and never fails: a
+  failed run reports what was spent so far.
+- `ToolConfig.Strict *bool` and `ToolConfig.WireInputSchema` (sent to the model
+  verbatim, with `~`-prefixed keys stripped and the caller's map never
+  mutated; arguments are still validated against the derived schema).
+- `ToolConfig.NextTurnParams` (keys `NextTurnParamInput`, `...ToolChoice`,
+  `...Model`, `...Models`, `...Temperature`, `...MaxOutputTokens`, `...TopP`,
+  `...TopK`, `...Instructions`): compute the next request's parameters from
+  the input a call ran on. They run only for calls whose tool body ran and
+  returned without error (never for blocked, denied, invalid, or failed
+  calls), compose across tools in `Tools` order, and also shape the forced
+  final turn. A computed `toolChoice` (e.g. widening `allowed_tools`) becomes
+  the choice for later turns without touching the `tools` array.
+  `ApplyNextTurnParamsToRequest` now applies all of these keys, and nil clears
+  a parameter.
+- `ToolConfig.ToModelOutput`: map a successful result to the content array
+  sent to the model, given the decoded input; it applies on every result path
+  including approval resumes. Content arrays (text/image/file blocks) in tool
+  outputs and unsent results are sent as content arrays rather than
+  JSON-encoded, including after a state round trip.
+- `CallModelInput.ActiveTools` narrows `Tools` to the named client tools
+  (server tools always kept, unknown names ignored) for both the request and
+  execution.
+- `ConversationPausedError`, `ErrDuplicateToolName`,
+  `ErrConflictingApprovalDecision`, `FindDuplicateClientToolName`,
+  `AssertUniqueClientToolNames`, `ResponseHasToolCalls`,
+  `ParsedToolCall.PreToolUseApplied`,
+  `ConversationState.ConsumedForcedToolChoiceKey`.
+
+Not yet ported from `@openrouter/agent` 0.9.0–1.3.1 (no Go equivalent yet):
+
+- Doom-loop detection (`doomLoop`, `DoomLoopMonitor`, escalation, the
+  `DoomLoopDetected` hook, `ConversationState.doomLoop`).
+- Async tool lifecycles (`background` / `deferred` tools, the built-in `task`
+  tool, steering, `tool.agent()` subagents, per-tool timeouts,
+  `toolConcurrency`, `resumeToolResults`, the `awaiting_async_tools` status).
+- The tool-set helper (`createToolSet`); only its `ActiveTools` filter is
+  ported.
+- MCP integration (`createMCPTools` and the `/mcp` subpath) and streamed
+  replay compaction (`streamReplay`).
+
+Compatibility notes:
+
+- Go has no function-valued `ToolChoice` (only `ModelFunc` and
+  `InstructionsFunc` are dynamic), so upstream's re-arming of a dynamically
+  resolved forced choice has no Go counterpart; a `NextTurnParams`
+  `toolChoice` is the way to change it between turns.
+- Tool context in Go has no schema, so upstream's parsed/validated
+  `setContext` values (#161) do not apply.
+- NextTurnParams functions run in sorted key order (Go maps are unordered);
+  upstream runs them in declaration order.
+
+Earlier unreleased changes:
 
 - Fixed a possible nil-pointer dereference in the `AllowFinalResponse` test path
   and lower-cased the `stop hook: …` wrapped error string to follow Go
   conventions (it was `Stop hook: …`). If you match on that error's text rather
   than using `errors.Is`/`errors.As`, update the comparison.
-- No behavior changes to the public API. The rest of this release is test and CI
+- The rest of that earlier work is test and CI
   hardening: the race detector, a coverage ratchet, and per-required-symbol
   coverage are now enforced gates, and `ToolEventBroadcaster` plus the
   `stream_guards.go` predicates are now used by the streaming loop instead of
@@ -68,6 +216,7 @@
 | `result.getToolCalls()` | `result.ToolCalls(ctx)` |
 | `result.getFullResponsesStream()` | `result.FullResponsesStream(ctx)` |
 | `result.getNewMessagesStream()` | `result.NewMessagesStream(ctx)` |
+| `result.getUsage()` | `result.Usage(ctx)` |
 | `createInitialState()` | `CreateInitialState()` |
 | `appendToMessages(...)` | `AppendToMessages(...)` |
 | `updateState(...)` | `UpdateState(...)` |

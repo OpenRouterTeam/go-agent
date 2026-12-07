@@ -51,7 +51,7 @@ func TestMixedApprovalExecutesAutoToolsBeforePausing(t *testing.T) {
 
 	autoCall := components.OutputFunctionCallItem{CallID: "call_auto", Name: "auto", Arguments: `{"query":"a"}`}
 	dangerCall := components.OutputFunctionCallItem{CallID: "call_danger", Name: "danger", Arguments: `{"query":"b"}`}
-	pauseResp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	pauseResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(autoCall),
 		components.CreateOutputItemsFunctionCall(dangerCall),
 	}}
@@ -80,7 +80,7 @@ func TestMixedApprovalExecutesAutoToolsBeforePausing(t *testing.T) {
 	}
 
 	// Resume with approval — both auto output and approved output must be sent.
-	finalResp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	finalResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	createdFinal := operations.CreateCreateResponsesResponseOpenResponsesResult(finalResp)
 	resumeSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFinal}}
 	resumed, err := CallModel(context.Background(), resumeSender, CallModelInput{Model: "openai/test", Tools: []Tool{autoTool, approveTool}, State: &state, ApproveToolCalls: []string{"call_danger"}})
@@ -108,7 +108,7 @@ func TestMixedApprovalRejectStillSendsAutoOutput(t *testing.T) {
 	}})
 	autoCall := components.OutputFunctionCallItem{CallID: "call_auto", Name: "auto", Arguments: `{"query":"a"}`}
 	dangerCall := components.OutputFunctionCallItem{CallID: "call_danger", Name: "danger", Arguments: `{"query":"b"}`}
-	pauseResp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	pauseResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(autoCall),
 		components.CreateOutputItemsFunctionCall(dangerCall),
 	}}
@@ -126,7 +126,7 @@ func TestMixedApprovalRejectStillSendsAutoOutput(t *testing.T) {
 		t.Fatalf("auto output must be saved before pause even when other call is rejected")
 	}
 
-	finalResp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("ok")}
+	finalResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("ok")}
 	createdFinal := operations.CreateCreateResponsesResponseOpenResponsesResult(finalResp)
 	resumeSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFinal}}
 	resumed, err := CallModel(context.Background(), resumeSender, CallModelInput{Model: "openai/test", Tools: []Tool{autoTool, approveTool}, State: &state, RejectToolCalls: []string{"call_danger"}})
@@ -157,7 +157,7 @@ func TestMixedRegularHITLPreservesRegularOutput(t *testing.T) {
 	}})
 	regularCall := components.OutputFunctionCallItem{CallID: "call_reg", Name: "fetch", Arguments: `{"query":"a"}`}
 	hitlCall := components.OutputFunctionCallItem{CallID: "call_hitl", Name: "confirm", Arguments: `{"query":"b"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(regularCall),
 		components.CreateOutputItemsFunctionCall(hitlCall),
 	}}

@@ -165,24 +165,61 @@ func AppendToMessages(state ConversationState, items ...components.InputsUnion1)
 	return UpdateState(state, func(s *ConversationState) { s.Messages = append(s.Messages, items...) })
 }
 
+// ToolRequiresApproval decides whether call needs human approval.
+//
+// Predicates decide on the same value the tool body will receive (upstream
+// #94): the call's arguments are first decoded and validated the way
+// Execute does, and the predicate sees a copy of the call carrying that
+// parsed object. The call itself is never mutated.
+//
+//   - A call-level check (CallModelInput.Approval) always takes precedence.
+//     It receives the parsed copy, or the raw call when parsing fails.
+//   - A tool-level predicate (ToolConfig.Approval) fails closed — the call
+//     requires approval — when the arguments do not parse, because a
+//     PreToolUse hook may later repair them into executable input.
+//   - A static RequireApproval flag needs no parsing.
 func ToolRequiresApproval(ctx context.Context, t Tool, call ParsedToolCall, turn TurnContext, callLevel ToolApprovalCheck) (bool, error) {
 	if IsServerTool(t) {
 		return false, nil
 	}
+	parsed, ok := parseCallInput(t, call)
+	parsedCall := call
+	if ok {
+		parsedCall.Arguments = parsed
+		parsedCall.RawArgs = ""
+	}
 	if callLevel != nil {
-		return callLevel(ctx, call, turn)
+		if !ok {
+			return callLevel(ctx, call, turn)
+		}
+		return callLevel(ctx, parsedCall, turn)
+	}
+	if p, isPredicate := t.(approvalPredicateTool); isPredicate && p.hasApprovalPredicate() {
+		if !ok {
+			return true, nil
+		}
+		return t.RequiresApproval(ctx, parsedCall, turn)
 	}
 	return t.RequiresApproval(ctx, call, turn)
 }
 
+// toolRequiresApprovalByName resolves name against tools and applies
+// ToolRequiresApproval. Unknown names fall back to the call-level check
+// (upstream: a call-level check runs even when no tool matches).
+func toolRequiresApprovalByName(ctx context.Context, tools []Tool, call ParsedToolCall, turn TurnContext, callLevel ToolApprovalCheck) (bool, error) {
+	t := FindToolByName(tools, call.Name)
+	if t == nil {
+		if callLevel != nil {
+			return callLevel(ctx, call, turn)
+		}
+		return false, nil
+	}
+	return ToolRequiresApproval(ctx, t, call, turn, callLevel)
+}
+
 func PartitionToolCalls(ctx context.Context, tools []Tool, calls []ParsedToolCall, turn TurnContext, callLevel ToolApprovalCheck) (approved []ParsedToolCall, pending []ParsedToolCall, err error) {
 	for _, call := range calls {
-		t := FindToolByName(tools, call.Name)
-		if t == nil {
-			approved = append(approved, call)
-			continue
-		}
-		req, err := ToolRequiresApproval(ctx, t, call, turn, callLevel)
+		req, err := toolRequiresApprovalByName(ctx, tools, call, turn, callLevel)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -193,6 +230,24 @@ func PartitionToolCalls(ctx context.Context, tools []Tool, calls []ParsedToolCal
 		}
 	}
 	return approved, pending, nil
+}
+
+// mutatedInputRequiresApproval re-checks only the approval sources whose
+// answer can depend on input — a call-level check or a tool-level predicate —
+// after a PreToolUse hook changed a call's arguments. A static
+// RequireApproval flag was already decided on the original call.
+func mutatedInputRequiresApproval(ctx context.Context, tools []Tool, call ParsedToolCall, turn TurnContext, callLevel ToolApprovalCheck) (bool, error) {
+	if callLevel != nil {
+		return toolRequiresApprovalByName(ctx, tools, call, turn, callLevel)
+	}
+	t := FindToolByName(tools, call.Name)
+	if t == nil {
+		return false, nil
+	}
+	if p, ok := t.(approvalPredicateTool); !ok || !p.hasApprovalPredicate() {
+		return false, nil
+	}
+	return ToolRequiresApproval(ctx, t, call, turn, nil)
 }
 
 func CreateUnsentResult(call ParsedToolCall, output any) UnsentToolResult {
@@ -216,6 +271,12 @@ func UnsentResultsToAPIFormatWithError(results []UnsentToolResult) ([]components
 		out := r.Output
 		if r.Error != "" {
 			out = map[string]any{"error": r.Error}
+		} else if content, ok := toolOutputContent(out); ok {
+			// Content arrays (text/image/file blocks, e.g. from
+			// ToModelOutput) pass through directly.
+			item := components.FunctionCallOutputItem{CallID: r.CallID, Output: components.CreateFunctionCallOutputItemOutputUnion2ArrayOfFunctionCallOutputItemOutputUnion1(content), Type: components.FunctionCallOutputItemTypeFunctionCallOutputFunctionCallOutput}
+			items = append(items, components.CreateInputsUnion1FunctionCallOutputItem(item))
+			continue
 		}
 		var s string
 		if str, ok := out.(string); ok {

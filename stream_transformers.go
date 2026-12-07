@@ -32,7 +32,38 @@ func ExtractTextFromResponse(resp components.OpenResponsesResult) string {
 	return b.String()
 }
 
+// isResponseCompleted reports whether resp reached the `completed` terminal
+// status, making its function_call items eligible for local tool execution.
+// Non-completed responses (`incomplete` for max_output_tokens or
+// content_filter, `failed`, `cancelled`, `in_progress`, `queued`, or any
+// unknown status) must not trigger tool execution: their output may be
+// truncated, filtered, errored, cancelled, or still in flight (upstream #125,
+// #177). The caller still receives the response with its output, status, and
+// IncompleteDetails intact.
+func isResponseCompleted(resp components.OpenResponsesResult) bool {
+	return resp.Status == components.OpenAIResponsesResponseStatusCompleted
+}
+
+// ExtractToolCallsFromResponse extracts the tool calls of a completed
+// response. Any response whose Status is not "completed" yields no tool calls.
 func ExtractToolCallsFromResponse(resp components.OpenResponsesResult) []ParsedToolCall {
+	if !isResponseCompleted(resp) {
+		return nil
+	}
+	return extractEmittedToolCalls(resp)
+}
+
+// ResponseHasToolCalls reports whether resp carries tool calls the loop
+// should execute: only a completed response is eligible.
+func ResponseHasToolCalls(resp components.OpenResponsesResult) bool {
+	return len(ExtractToolCallsFromResponse(resp)) > 0
+}
+
+// extractEmittedToolCalls returns every function_call the model emitted,
+// regardless of the response's terminal status. It backs the
+// ToolCallsStream consumer view, which (like upstream getToolCallsStream)
+// reports emitted calls rather than deciding execution.
+func extractEmittedToolCalls(resp components.OpenResponsesResult) []ParsedToolCall {
 	var calls []ParsedToolCall
 	for _, item := range resp.Output {
 		if item.OutputFunctionCallItem == nil {

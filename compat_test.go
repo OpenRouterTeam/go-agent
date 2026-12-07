@@ -8,7 +8,7 @@ import (
 )
 
 func TestFormatCompatibilityCarriesMetadataAndUnsupportedContent(t *testing.T) {
-	resp := components.OpenResponsesResult{ID: "resp_1", Model: "model", OutputText: openrouter.String("hi")}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Model: "model", OutputText: openrouter.String("hi")}
 	msg, err := ToClaudeMessage(resp)
 	if err != nil {
 		t.Fatalf("ToClaudeMessage: %v", err)

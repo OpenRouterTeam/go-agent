@@ -85,7 +85,7 @@ func TestApprovalResumeReplaysFunctionCallBeforeOutput(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	pauseResp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	pauseResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
 	createdPause := operations.CreateCreateResponsesResponseOpenResponsesResult(pauseResp)
 	pauseSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdPause}}
 	paused, err := CallModel(context.Background(), pauseSender, CallModelInput{Model: "openai/test", Input: "hi", Tools: []Tool{tool}})
@@ -100,7 +100,7 @@ func TestApprovalResumeReplaysFunctionCallBeforeOutput(t *testing.T) {
 		t.Fatalf("expected awaiting approval, got %s pending=%d", state.Status, len(state.PendingToolCalls))
 	}
 
-	finalResp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	finalResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	createdFinal := operations.CreateCreateResponsesResponseOpenResponsesResult(finalResp)
 	resumeSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFinal}}
 	resumed, err := CallModel(context.Background(), resumeSender, CallModelInput{Model: "openai/test", Tools: []Tool{tool}, State: &state, ApproveToolCalls: []string{"call_1"}})
@@ -127,8 +127,8 @@ func TestAllowFinalResponseSendsNoToolsRequestOnStop(t *testing.T) {
 		return "tool output", nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("final")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("final")}
 	createdFirst := operations.CreateCreateResponsesResponseOpenResponsesResult(first)
 	createdSecond := operations.CreateCreateResponsesResponseOpenResponsesResult(second)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFirst, &createdSecond}}
@@ -173,8 +173,8 @@ func TestAllowFinalResponseSendsNoToolsRequestOnStop(t *testing.T) {
 func TestFollowUpRequestPreservesAccumulatedInputHistory(t *testing.T) {
 	tool := MustNewTool(ToolConfig[sampleInput]{Name: "search", Execute: func(context.Context, sampleInput, ToolExecuteContext) (any, error) { return "tool output", nil }})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	createdFirst := operations.CreateCreateResponsesResponseOpenResponsesResult(first)
 	createdSecond := operations.CreateCreateResponsesResponseOpenResponsesResult(second)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFirst, &createdSecond}}
@@ -201,9 +201,9 @@ func TestHITLOnResponseReceivedRewritesFreshToolOutput(t *testing.T) {
 	}})
 	state := CreateInitialState()
 	fc := components.OutputFunctionCallItem{CallID: "call_1", Name: "review", Arguments: `{"query":"go"}`}
-	state = persistResponseToState(t, state, components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(fc)}})
+	state = persistResponseToState(t, state, components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(fc)}})
 	toolOutput := components.CreateInputsUnion1FunctionCallOutputItem(components.FunctionCallOutputItem{CallID: "call_1", Output: components.CreateFunctionCallOutputItemOutputUnion2Str(`{"human":"yes"}`), Type: components.FunctionCallOutputItemTypeFunctionCallOutputFunctionCallOutput})
-	resp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("ok")}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("ok")}
 	created := operations.CreateCreateResponsesResponseOpenResponsesResult(resp)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&created}}
 	result, err := CallModel(context.Background(), sender, CallModelInput{Model: "openai/test", Tools: []Tool{tool}, State: &state, Input: []components.InputsUnion1{toolOutput}})

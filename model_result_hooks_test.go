@@ -27,8 +27,8 @@ func twoTurnSender(first, second components.OpenResponsesResult) *fakeSender {
 // AllowFinalResponse behaves like bare `true` (default-on), not like `false`.
 func TestAllowFinalResponseDefaultOnOmitted(t *testing.T) {
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("final")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("final")}
 	sender := twoTurnSender(first, second)
 
 	result, err := CallModel(context.Background(), sender, CallModelInput{
@@ -55,8 +55,8 @@ func TestAllowFinalResponseDefaultOnOmitted(t *testing.T) {
 // enables the final turn (tool calls forbidden) but appends no directive message.
 func TestAllowFinalResponseEmptyStringSuppressesDirective(t *testing.T) {
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("final")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("final")}
 	sender := twoTurnSender(first, second)
 
 	result, err := CallModel(context.Background(), sender, CallModelInput{
@@ -87,8 +87,8 @@ func TestAllowFinalResponseEmptyStringSuppressesDirective(t *testing.T) {
 // stops the run on the halted tool-call turn with no forced final request.
 func TestAllowFinalResponseFalseDisablesFinalTurn(t *testing.T) {
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("should not be requested")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("should not be requested")}
 	sender := twoTurnSender(first, second)
 
 	result, err := CallModel(context.Background(), sender, CallModelInput{
@@ -110,8 +110,8 @@ func TestAllowFinalResponseFalseDisablesFinalTurn(t *testing.T) {
 // string replaces the default directive wording.
 func TestAllowFinalResponseCustomStringOverridesWording(t *testing.T) {
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("final")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("final")}
 	sender := twoTurnSender(first, second)
 
 	result, err := CallModel(context.Background(), sender, CallModelInput{
@@ -150,7 +150,7 @@ func TestAwaitingClientToolsStatusForUnresolvedManualTool(t *testing.T) {
 	}})
 	autoCall := components.OutputFunctionCallItem{CallID: "call_auto", Name: "auto", Arguments: `{"query":"x"}`}
 	manualCall := components.OutputFunctionCallItem{CallID: "call_manual", Name: "manual_tool", Arguments: `{"query":"y"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(autoCall),
 		components.CreateOutputItemsFunctionCall(manualCall),
 	}}
@@ -186,11 +186,12 @@ func TestHooksSessionAndPostModelCallLifecycle(t *testing.T) {
 	tool := searchTool(t)
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
 	first := components.OpenResponsesResult{
-		ID: "resp_1", Model: "openai/test",
+		Status: components.OpenAIResponsesResponseStatusCompleted,
+		ID:     "resp_1", Model: "openai/test",
 		Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)},
 		Usage:  optionalUsage(10, 5),
 	}
-	second := components.OpenResponsesResult{ID: "resp_2", Model: "openai/test", OutputText: openrouter.String("done"), Usage: optionalUsage(3, 2)}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", Model: "openai/test", OutputText: openrouter.String("done"), Usage: optionalUsage(3, 2)}
 	sender := twoTurnSender(first, second)
 
 	manager := NewHooksManager()
@@ -276,7 +277,7 @@ func TestHooksPreToolUseBlockSynthesizesRejection(t *testing.T) {
 		return "should not run", nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "danger", Arguments: `{"query":"x"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
 	createdFirst := operations.CreateCreateResponsesResponseOpenResponsesResult(first)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFirst}}
 
@@ -317,8 +318,8 @@ func optionalUsage(input, output int64) optionalnullable.OptionalNullable[compon
 func TestHooksStopForceResumeContinuesLoopPastStopWhen(t *testing.T) {
 	tool := searchTool(t)
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	sender := twoTurnSender(first, second)
 
 	manager := NewHooksManager()
@@ -361,8 +362,8 @@ func TestHooksStopForceResumeContinuesLoopPastStopWhen(t *testing.T) {
 func TestHooksStopAppendPromptInjectsUserMessage(t *testing.T) {
 	tool := searchTool(t)
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	first := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	second := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	first := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	sender := twoTurnSender(first, second)
 
 	manager := NewHooksManager()
@@ -404,7 +405,7 @@ func TestHooksStopAppendPromptInjectsUserMessage(t *testing.T) {
 func TestHooksStopForceResumeCapsConsecutiveOverrides(t *testing.T) {
 	manual := MustNewTool(ToolConfig[sampleInput]{Name: "manual_tool", Manual: true})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "manual_tool", Arguments: `{"query":"go"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
 	created := operations.CreateCreateResponsesResponseOpenResponsesResult(resp)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&created}}
 
@@ -442,8 +443,8 @@ func TestHooksPermissionRequestAllowBypassesApprovalGate(t *testing.T) {
 		return "done", nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "danger", Arguments: `{"query":"x"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	final := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	final := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	sender := twoTurnSender(resp, final)
 
 	manager := NewHooksManager()
@@ -486,8 +487,8 @@ func TestHooksPermissionRequestDenySkipsExecutionWithoutPausing(t *testing.T) {
 		return "done", nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "danger", Arguments: `{"query":"x"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
-	final := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	final := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	sender := twoTurnSender(resp, final)
 
 	manager := NewHooksManager()
@@ -529,7 +530,7 @@ func TestHooksPermissionRequestAskUserFallsThroughToApproval(t *testing.T) {
 		return "done", nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "danger", Arguments: `{"query":"x"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
 	created := operations.CreateCreateResponsesResponseOpenResponsesResult(resp)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&created}}
 
@@ -558,7 +559,7 @@ func TestHooksPermissionRequestAskUserFallsThroughToApproval(t *testing.T) {
 // TestHooksUserPromptSubmitMutatesInitialInput verifies UserPromptSubmit can
 // rewrite the initial string input before the first model request is sent.
 func TestHooksUserPromptSubmitMutatesInitialInput(t *testing.T) {
-	resp := components.OpenResponsesResult{ID: "resp_1", OutputText: openrouter.String("done")}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", OutputText: openrouter.String("done")}
 	created := operations.CreateCreateResponsesResponseOpenResponsesResult(resp)
 	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&created}}
 
@@ -637,7 +638,7 @@ func TestPostModelCallTurnTypeDistinguishesResumeFromInitial(t *testing.T) {
 	}})
 	autoCall := components.OutputFunctionCallItem{CallID: "call_auto", Name: "auto", Arguments: `{"query":"a"}`}
 	dangerCall := components.OutputFunctionCallItem{CallID: "call_danger", Name: "danger", Arguments: `{"query":"b"}`}
-	pauseResp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	pauseResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(autoCall),
 		components.CreateOutputItemsFunctionCall(dangerCall),
 	}}
@@ -653,7 +654,7 @@ func TestPostModelCallTurnTypeDistinguishesResumeFromInitial(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	finalResp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	finalResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	createdFinal := operations.CreateCreateResponsesResponseOpenResponsesResult(finalResp)
 	resumeSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFinal}}
 
@@ -695,7 +696,7 @@ func TestHooksSessionStartEndDoNotRefireOnApprovalResume(t *testing.T) {
 	}})
 	autoCall := components.OutputFunctionCallItem{CallID: "call_auto", Name: "auto", Arguments: `{"query":"a"}`}
 	dangerCall := components.OutputFunctionCallItem{CallID: "call_danger", Name: "danger", Arguments: `{"query":"b"}`}
-	pauseResp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	pauseResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(autoCall),
 		components.CreateOutputItemsFunctionCall(dangerCall),
 	}}
@@ -711,7 +712,7 @@ func TestHooksSessionStartEndDoNotRefireOnApprovalResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	finalResp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	finalResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	createdFinal := operations.CreateCreateResponsesResponseOpenResponsesResult(finalResp)
 	resumeSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFinal}}
 
@@ -793,7 +794,7 @@ func TestStateAccessorPersistsWhenResumeRepauses(t *testing.T) {
 
 	call1 := components.OutputFunctionCallItem{CallID: "call_d1", Name: "danger1", Arguments: `{"query":"a"}`}
 	call2 := components.OutputFunctionCallItem{CallID: "call_d2", Name: "danger2", Arguments: `{"query":"b"}`}
-	pauseResp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	pauseResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(call1),
 		components.CreateOutputItemsFunctionCall(call2),
 	}}
@@ -842,7 +843,7 @@ func TestStateAccessorPersistsWhenResumeRepauses(t *testing.T) {
 	// A THIRD CallModel call reloads from the SAME accessor (as a caller
 	// relying solely on StateAccessor would) and decides the remaining call.
 	// It must not re-execute danger1.
-	finalResp := components.OpenResponsesResult{ID: "resp_2", OutputText: openrouter.String("done")}
+	finalResp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_2", OutputText: openrouter.String("done")}
 	createdFinal := operations.CreateCreateResponsesResponseOpenResponsesResult(finalResp)
 	finalSender := &fakeSender{responses: []*operations.CreateResponsesResponse{&createdFinal}}
 	final, err := CallModel(context.Background(), finalSender, CallModelInput{
