@@ -25,7 +25,7 @@ func pausedResult(t *testing.T) (*ModelResult, *fakeSender) {
 		return nil, nil
 	}})
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "danger", Arguments: `{"query":"go"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(call),
 	}}
 	created := operations.CreateCreateResponsesResponseOpenResponsesResult(resp)

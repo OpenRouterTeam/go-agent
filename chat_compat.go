@@ -19,7 +19,7 @@ type ChatMessage struct {
 // Chat-style assistant message, carrying id/model/status metadata and any
 // unsupported content so a round trip through FromChatMessages is lossless.
 func ToChatMessage(resp components.OpenResponsesResult) ChatMessage {
-	return ChatMessage{Role: "assistant", Content: ExtractTextFromResponse(resp), ToolCalls: ExtractToolCallsFromResponse(resp), Metadata: map[string]any{"id": resp.ID, "model": resp.Model, "status": string(resp.Status), "unsupported_content": ScanUnsupportedContent(resp)}}
+	return ChatMessage{Role: "assistant", Content: ExtractTextFromResponse(resp), ToolCalls: extractEmittedToolCalls(resp), Metadata: map[string]any{"id": resp.ID, "model": resp.Model, "status": string(resp.Status), "unsupported_content": ScanUnsupportedContent(resp)}}
 }
 
 // FromChatMessages converts OpenAI Chat-style messages into OpenRouter input
@@ -36,10 +36,23 @@ func FromChatMessages(messages []ChatMessage) ([]components.InputsUnion1, error)
 			out = append(out, components.CreateInputsUnion1FunctionCallOutputItem(components.FunctionCallOutputItem{CallID: m.ToolCallID, Output: components.CreateFunctionCallOutputItemOutputUnion2Str(result), Type: components.FunctionCallOutputItemTypeFunctionCallOutputFunctionCallOutput}))
 			continue
 		}
-		if text, ok := m.Content.(string); ok {
-			out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Str(text)))
-		} else {
-			out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Any(m.Content)))
+		// An assistant message with no content is omitted only when tool
+		// calls replace it; a content-less assistant message without tool
+		// calls still round-trips as an empty message (upstream #93).
+		skipMessage := false
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			text, err := contentToStringWithError(m.Content)
+			if err != nil {
+				return nil, fmt.Errorf("encode chat assistant content: %w", err)
+			}
+			skipMessage = text == ""
+		}
+		if !skipMessage {
+			if text, ok := m.Content.(string); ok {
+				out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Str(text)))
+			} else {
+				out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Any(m.Content)))
+			}
 		}
 		for _, call := range m.ToolCalls {
 			args := call.RawArgs
@@ -50,7 +63,10 @@ func FromChatMessages(messages []ChatMessage) ([]components.InputsUnion1, error)
 				}
 				args = string(b)
 			}
-			out = append(out, components.CreateInputsUnion1FunctionCallItem(components.FunctionCallItem{ID: callKey(call), CallID: call.CallID, Name: call.Name, Arguments: args, Type: components.FunctionCallItemTypeFunctionCall}))
+			// Arguments are forwarded already serialized; the item is a
+			// completed call (upstream #93).
+			status := components.ToolCallStatusCompleted
+			out = append(out, components.CreateInputsUnion1FunctionCallItem(components.FunctionCallItem{ID: callKey(call), CallID: call.CallID, Name: call.Name, Arguments: args, Status: &status, Type: components.FunctionCallItemTypeFunctionCall}))
 		}
 	}
 	return out, nil

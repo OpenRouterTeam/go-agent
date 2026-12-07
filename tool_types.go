@@ -127,6 +127,12 @@ type ParsedToolCall struct {
 	Name      string
 	Arguments any
 	RawArgs   string
+	// PreToolUseApplied marks a persisted pending call whose PreToolUse hook
+	// already ran (and whose Arguments are the hook's effective input) before
+	// the approval pause, so an approval resume does not apply the hook a
+	// second time. Additive: legacy state without the marker keeps running
+	// the hook on resume (upstream `preToolUseApplied`).
+	PreToolUseApplied bool `json:",omitempty"`
 }
 
 type TypedToolCall = ParsedToolCall
@@ -140,6 +146,12 @@ type ToolExecutionResult struct {
 	Source ToolSource
 	Output any
 	Error  error
+	// Events is no longer populated: generator yields are broadcast live via
+	// ToolExecuteContext.Emit / ToolStream "tool.preliminary" events and are
+	// not accumulated into the terminal result (upstream 1.0.0, #110). The
+	// field is kept so existing code that reads it still compiles.
+	//
+	// Deprecated: always nil.
 	Events []any
 }
 
@@ -222,6 +234,14 @@ type ConversationState struct {
 	Status             ConversationStatus
 	CreatedAt          int64
 	UpdatedAt          int64
+	// ConsumedForcedToolChoiceKey records that the caller's forced
+	// ToolChoice (required, a specific tool, or allowed_tools with mode
+	// required) already produced a tool call in this logical run, so
+	// follow-up requests — including the first request after an
+	// approval/HITL/client-tool resume — relax it to auto. Cleared when the
+	// run completes or is interrupted. Additive within version 1 (upstream
+	// `consumedForcedToolChoiceKey`).
+	ConsumedForcedToolChoiceKey string `json:",omitempty"`
 }
 
 type StateAccessor interface {

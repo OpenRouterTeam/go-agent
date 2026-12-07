@@ -9,10 +9,15 @@ import (
 type DynamicValue[T any] func(context.Context, TurnContext) (T, error)
 
 type CallModelInput struct {
-	Model              string
-	ModelFunc          DynamicValue[string]
-	Input              any
-	Tools              []Tool
+	Model     string
+	ModelFunc DynamicValue[string]
+	Input     any
+	Tools     []Tool
+	// ActiveTools, when non-nil, narrows Tools to the client tools with these
+	// names (server tools are always kept; unknown names are ignored) before
+	// anything is sent or executed, so the model cannot call — and the
+	// engine never dispatches — a filtered-out tool (upstream `activeTools`).
+	ActiveTools        []string
 	StopWhen           []StopCondition
 	AllowFinalResponse any
 	// StrictFinalResponse: when true, skips the one-shot retry that would
