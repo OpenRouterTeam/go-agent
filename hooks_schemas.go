@@ -16,6 +16,7 @@ const (
 	HookNameSessionStart       HookName = "SessionStart"
 	HookNameSessionEnd         HookName = "SessionEnd"
 	HookNamePostModelCall      HookName = "PostModelCall"
+	HookNameDoomLoopDetected   HookName = "DoomLoopDetected"
 )
 
 // builtInHookNames mirrors upstream's BUILT_IN_HOOK_NAMES set, used by
@@ -31,9 +32,10 @@ var builtInHookNames = map[string]bool{
 	string(HookNameSessionStart):       true,
 	string(HookNameSessionEnd):         true,
 	string(HookNamePostModelCall):      true,
+	string(HookNameDoomLoopDetected):   true,
 }
 
-// IsBuiltInHookName reports whether name is one of the nine built-in hooks.
+// IsBuiltInHookName reports whether name is one of the ten built-in hooks.
 func IsBuiltInHookName(name string) bool { return builtInHookNames[name] }
 
 //#region Payload & Result types
@@ -204,6 +206,8 @@ const (
 	SessionEndReasonError    SessionEndReason = "error"
 	SessionEndReasonMaxTurns SessionEndReason = "max_turns"
 	SessionEndReasonComplete SessionEndReason = "complete"
+	// SessionEndReasonDoomLoop: a doom-loop `stop` verdict halted the run.
+	SessionEndReasonDoomLoop SessionEndReason = "doom_loop"
 )
 
 // SessionEndPayload is delivered exactly once per run that reached

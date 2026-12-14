@@ -1,11 +1,26 @@
 package agent
 
+// ToolEventBroadcaster fans tool stream events out to multiple concurrent
+// subscribers. Full replay is the default; active-consumers replay compacts
+// events already delivered to every attached subscriber.
 type ToolEventBroadcaster struct {
 	stream *ReusableStream[ToolStreamEvent]
 }
 
+// ToolEventBroadcasterOptions configures NewToolEventBroadcasterWithOptions.
+type ToolEventBroadcasterOptions struct {
+	// Replay is the replay policy. Empty (or unknown) means StreamReplayFull.
+	Replay StreamReplay
+}
+
 func NewToolEventBroadcaster() *ToolEventBroadcaster {
-	return &ToolEventBroadcaster{stream: NewReusableStream[ToolStreamEvent]()}
+	return NewToolEventBroadcasterWithOptions(ToolEventBroadcasterOptions{})
+}
+
+func NewToolEventBroadcasterWithOptions(opts ToolEventBroadcasterOptions) *ToolEventBroadcaster {
+	return &ToolEventBroadcaster{
+		stream: NewReusableStreamWithOptions[ToolStreamEvent](ReusableStreamOptions(opts)),
+	}
 }
 func (b *ToolEventBroadcaster) Push(event ToolStreamEvent) { b.stream.Push(event) }
 func (b *ToolEventBroadcaster) Complete()                  { b.stream.Complete(nil) }

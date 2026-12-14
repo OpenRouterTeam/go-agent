@@ -1,5 +1,91 @@
 # go-agent Changelog
 
+## Async Tools, Doom-Loop Detection, Tool Sets, And 1.3.2 Parity (ported from `@openrouter/agent@1.3.2`)
+
+### New features
+
+- **Async tools.** `ToolConfig.Run` with `Lifecycle` (`ToolLifecycleSync` default, `ToolLifecycleBackground`, `ToolLifecycleDeferred`) is the unified tool kind:
+  - Background tools that settle inside `Grace` (default 250ms) behave like sync tools. Otherwise the model gets a pending placeholder, the loop keeps going, and the result is injected as a `tool_task_result` user message at the next safe turn boundary.
+  - `AsyncToolsConfig.OnRunEnd` (`drain` default / `detach` / `cancel`) decides what happens to tasks still running when the run ends.
+  - Deferred tools return `rc.Defer(taskID)` and pause the run with the new `ConversationStatusAwaitingAsyncTools`. Settle them with `TypedTool.Resolve` / `Fail` / `Cancel` or `ResumeToolResults`, from any process holding the `StateAccessor`.
+  - Settlement is at-most-once (`*ToolTaskAlreadySettledError`). It is bound to the owning tool's schema fingerprint, so a same-named tool with a looser output schema cannot settle another tool's task.
+- **Universal `task` tool.** When a long-running tool is registered, one `task` tool is appended. The model uses it to check (status / logs / transcript), steer, fetch the result of, or cancel a task. Tools can provide a custom `Check` handler. `"task"` is now a reserved tool name.
+- **Async task control in code.**
+  - `ToolRunContext.Log` and `OnMessage`.
+  - `ModelResult.AsyncTasks`, `CancelTask`, `SendToTask`, `QueueUserMessage`.
+  - `tool.async_started` / `tool.async_settled` events.
+- **`NewAgentTool`.** A subagent tool whose work is a child `CallModel` run, delivered as a background task with a live transcript and steering.
+- **Tool timeouts and concurrency.** `ToolConfig.Timeout` / `CallModelInput.ToolTimeout` give the model a `{error, code: tool_timeout}`-style output and cancel the tool's context. `ToolConfig.MaxConcurrency` and `CallModelInput.ToolConcurrency` bound parallel execution. `ModelResult.Cancel` now also cancels in-flight tool work. `CallModelInput.RequestTimeout` bounds each model request.
+- **Doom-loop detection.** Set `CallModelInput.DoomLoop` to `true` or a `DoomLoopConfig`.
+  - It detects repeated identical tool calls (including repeated parallel fan-outs), repeated server-tool calls, and repeated text.
+  - It responds with a graduated ladder: observe → steer → escalate (stronger model and/or advisor consult) → block → stop.
+  - Use `ToolConfig.LoopKey` to define call identity, the new `DoomLoopDetected` hook to observe or override actions, and `ModelResult.DoomLoopVerdict` to read the verdict.
+  - Detector state persists in `ConversationState.DoomLoop`. A run halted this way ends with `SessionEndReasonDoomLoop`.
+  - The engine (`DoomLoopMonitor`, fingerprints) is exported and matches the cross-port conformance vectors.
+- **Tool sets.** `CreateToolSet` adds declarative activate / deactivate / conditional activation and situations. `CallModelInput.ActiveTools` limits which tools are sent and executable.
+- **`ModelResult.Usage`.** Aggregate token/cost usage across every model call of a run, with or without hooks.
+- **`NextTurnParams` is now wired into the loop.**
+  - A tool can change the next request's `model`, `instructions`, `temperature`, `toolChoice`, and more. `toolChoice` lets a tool-search tool widen an `allowed_tools` choice without touching `tools`.
+  - It runs only for calls whose tool body ran without error, with the input the tool actually ran on.
+- **New `ToolConfig` options.**
+  - `ToModelOutput` maps outputs to content items. It receives the decoded input and also applies on the approval-resume path.
+  - `Strict` is sent on the wire.
+  - `WireInputSchema` sends a caller-owned schema verbatim.
+  - `ContextSchema` (plus `CallModelInput.SharedContextSchema`) validates context writes. Context setters now return an error and leave the stored context unchanged on failure.
+- **MCP integration support.** `MarkMcp` accepts `MarkMcpOptions` (loop key, `McpToolAnnotations`, wire schema). `McpAnnotationsOf` reads the annotations back.
+- **Stream replay.** `CallModelInput.StreamReplay` (`StreamReplayActiveConsumers`) lets result streams drop history that every attached consumer has already received.
+- **Server tool ids.** `ServerToolConfig.ID` is a stable tool-set identity, defaulting to `server:<type>`.
+
+### Behavior changes and fixes
+
+- **Non-completed responses never run tools.** A response that is not `completed` — for example truncated at `max_output_tokens` (`incomplete`) — never executes its tool calls; the run finishes with that response. Streams now end on `response.incomplete`, and a `response.failed` event surfaces as an error.
+- **Approval hardening.**
+  - `ApproveToolCalls` / `RejectToolCalls` are de-duplicated.
+  - An id that appears in both lists, or decisions passed without state, makes `CallModel` return an error.
+  - Resuming a paused conversation without a decision now stays paused: no request is sent, and the supplied input is neither sent nor saved. `Response` / `Text` / `ToolCalls` and the streams then return an error naming the pause and the pending call ids.
+- **Approval-gate fixes.**
+  - The forced-final-response path now applies the approval gate, so it no longer runs approval-required tools unguarded.
+  - Approval predicates and lifecycle hooks see arguments decoded through the tool's input type. Undecodable arguments fail closed, so approval is required.
+  - Each call is gated once per response, and a `PreToolUse` mutation is re-gated.
+  - When a stop condition is already met and `AllowFinalResponse` is `false`, auto-approved siblings of a gated call are recorded as skipped instead of executed.
+- **Forced `tool_choice` relaxes to `auto`.** A forced choice (`required`, a specific tool, or `allowed_tools` with mode `required`) relaxes to `auto` after it produces a tool call, including across pauses, so the model can give a final text answer.
+- **Hooks.** A blocking hook chain (`PreToolUse`, `UserPromptSubmit`) that is aborted part-way now reports blocked (fails closed). `UserPromptSubmit` also handles structured (content-array) user messages.
+- **HITL outputs are validated before reaching the model.** They are checked against the output schema, and properties the schema closes off (`additionalProperties: false`) are stripped.
+- **Duplicate names rejected.** Two client tools with the same name are now rejected by `CallModel`.
+- **Generator yields are no longer collected** on `ToolExecutionResult.Events`; they are still streamed live.
+- **Interruption via state.** The loop now checks the `StateAccessor` for `InterruptedBy` at the top of each iteration. When it is set, the run stops, is saved as `ConversationStatusInterrupted` with a `PartialResponse` (text and tool calls), and ends with `SessionEndReasonUser`.
+- **One failing call no longer fails the run.** A call whose execution fails outright now becomes that call's error output, and the round continues.
+- **`ExecuteToolLoop` changes.** It refuses background/deferred tools before running their body, and it now skips manual tools and HITL calls that pause instead of returning results for them.
+- **Stop-condition steps changed.** `StopWhen` conditions now count **executed tool rounds** (as upstream does), so `StepCountIs(1)` stops after the first tool round, not after the first response. To stop on the first tool-call response, use `StepCountIs(0)`.
+- **Parallel tool calls.** Tool calls within one round now run in parallel (bounded by `ToolConcurrency`); outputs keep call order. Every HITL call in the round runs before the round pauses.
+- **Function tool `strict`.** The flag is now `null` (provider default) unless `ToolConfig.Strict` is set. It was previously always `true`.
+- **Flat tool schemas.** Schemas generated from Go structs are now flat (no root `$ref`/`$defs`), and validation follows local `$ref`s and checks `enum`/`const`. Previously, struct-derived schemas skipped field rules such as `required`.
+- **Invalid-JSON arguments are answered, not dropped.** A call with invalid JSON arguments now gets a parse-error output instead of being dropped.
+- **User input is persisted.** The caller's input for a turn is now saved to conversation state together with the first response, so resumed conversations keep the user prompt. State is also saved after every response and tool round, not only at pauses and completion.
+- **Executed call in `TurnContext`.** `ToolExecuteContext.Turn.ToolCall` now carries the executed call, and `ToolExecuteContext` gains `CallID` / `ConversationID`.
+- **Request IDs on tool outputs.** Tool outputs sent to the model carry the id `output_<callId>`.
+- **Chat compatibility.** `FromChatMessages` turns assistant `ToolCalls` into `function_call` items after the message, and drops an empty assistant message only when tool calls replace it. `IsClaudeStyleMessages` is now a structural check.
+
+### Compatibility notes
+
+- MCP support (`@openrouter/agent/mcp`, `createMCPTools`) is not ported: it needs an MCP client the Go substrate does not have. Only the tool-level MCP markers (`MarkMcp`, `MarkMcpOptions`, `McpToolAnnotations`) are available to integrations.
+- "Parsed input" (what hooks, predicates, `ToModelOutput`, and `NextTurnParams` receive) is the Go analog of Zod parsing: the arguments are decoded into the tool's input type and re-encoded. Zod defaults and transforms have no counterpart beyond what the type's JSON decoding does.
+- Output-schema stripping applies only to object schemas with `additionalProperties: false`. Go's JSON-Schema validator does not reject extra keys, so this is the closest equivalent of Zod's strip behavior.
+- In `DoomLoopLadder`, a threshold of `0` disables a rung (upstream uses `false`).
+- `ToolCallsStream` does not report the tool calls of a non-completed response. Upstream's stream view still reports them as they arrive.
+- With no `StopWhen`, go-agent still caps a run at `DefaultMaxTurns` executed rounds (or `MaxTurns`); upstream runs until the model stops calling tools.
+- Approval, HITL, and client-tool pauses work without a `StateAccessor`, using `ModelResult.State()` and `CallModelInput.State`. Upstream requires an accessor to pause for approval.
+- `SetContext` / `SetSharedContext` replace the entry and `MergeContext` / `MergeSharedContext` merge it. Writes are validated only when a schema is declared; without one they are stored, whereas upstream ignores them.
+- `StepResult.FinishReason` is filled with the response status (e.g. `completed`) for each executed round, so `FinishReasonIs` can match inside the loop; upstream leaves `finishReason` unset on loop steps.
+- Error strings follow Go's lowercase convention, so a few texts differ in case or wording from upstream's (e.g. `stream ended without completion event`).
+- Server-tool doom-loop identities are built from the item's JSON field names, which are snake_case in the Go SDK, so server-tool fingerprints are not comparable across ports. Client-tool fingerprints match the cross-port conformance vectors.
+- Blocking getters (`Text`, `Response`, `State`, …) honor their `context.Context`: a cancelled context stops the wait, not the run. Use `Cancel` to stop the run.
+- Serialized `ConversationState` uses Go field names at the top level (including the new `DoomLoop`, `PendingAsyncTools`, `SettledAsyncCallIDs`, `ConsumedForcedToolChoiceKey`), while nested entries such as `PendingAsyncTool` and the doom-loop state use upstream's camelCase keys. Go state blobs are not interchangeable with TypeScript ones.
+- `ExecuteToolLoop` runs a single round of tool calls and does not call the model, whereas upstream's `executeToolLoop` is a multi-round loop. Use `CallModel` for the full loop.
+- Only `ModelFunc` and `InstructionsFunc` can be resolved per turn. Upstream lets any request field be a function of the turn context.
+- Tool-set error messages follow Go's lowercase error-string convention (`unknown tool: "x"`, `duplicate tool ID: "x"`), so they differ in case from upstream's.
+- The `startup-import-closure` and `.test-d.ts` checks guard TypeScript module-load cost and conditional types; they have no Go equivalent.
+
 ## Unreleased
 
 - Fixed a possible nil-pointer dereference in the `AllowFinalResponse` test path
@@ -97,6 +183,17 @@
 | `markMcp(tool)` / `isMcpTool(tool)` | `MarkMcp(tool) Tool` / `IsMcpTool(tool) bool` |
 | tool result / stream event `source` | `Source ToolSource` (`ToolSourceClient` / `ToolSourceMCP`) on `ToolExecutionResult`, `ToolStreamEvent`, `ToolResultEvent` |
 | `awaiting_client_tools` | `ConversationStatusAwaitingClientTools` |
+| `awaiting_async_tools` | `ConversationStatusAwaitingAsyncTools` |
+| `tool({ run, lifecycle })` | `ToolConfig.Run` + `ToolConfig.Lifecycle` (`ToolLifecycle*`) |
+| `ctx.defer` / `ctx.log` / `ctx.onMessage` | `ToolRunContext.Defer` / `Log` / `OnMessage` |
+| deferred `.resolve` / `.fail` / `.cancel` | `TypedTool.Resolve` / `Fail` / `Cancel` |
+| `resumeToolResults` | `ResumeToolResults` |
+| `tool.agent()` | `NewAgentTool` |
+| `result.getUsage()` | `result.Usage(ctx)` |
+| `result.getDoomLoopVerdict()` | `result.DoomLoopVerdict(ctx)` |
+| `result.getAsyncTasks()` / `cancelTask` / `sendToTask` / `queueUserMessage` | `AsyncTasks()` / `CancelTask` / `SendToTask` / `QueueUserMessage` |
+| `createToolSet` | `CreateToolSet` |
+| `activeTools`, `doomLoop`, `toolTimeoutMs`, `toolConcurrency`, `asyncTools`, `streamReplay` | `ActiveTools`, `DoomLoop`, `ToolTimeout`, `ToolConcurrency`, `AsyncTools`, `StreamReplay` on `CallModelInput` |
 
 ## Compatibility Notes
 
@@ -113,4 +210,3 @@
 - `HooksManager.Off` is a best-effort match on the handler function's code pointer via `reflect`, since Go function values are not comparable the way upstream compares handler references; the unsubscribe function returned by `On`/`OnXxx` is the precise removal path.
 - go-sdk's `OpenResponsesResult` carries a separate `OutputText` convenience field alongside `Output` items (upstream's `output` is the sole content carrier), so go-agent does not port upstream's hard "empty final response is invalid" error — an empty `Output` array is not on its own a reliable invalidity signal in the Go SDK's response shape. go-agent still retries once when a completed run's final response has neither `Output` items nor extractable text after at least one tool round (`StrictFinalResponse` opts out of the retry), but it never turns that into a hard error the way upstream's `validateFinalResponse` does.
 - Go's `NewTool[T]` already carries a single input-type parameter without upstream's separate context-schema type parameter; `ToolExecuteContext.Context`/`.Shared` are `map[string]any` by design (idiomatic divergence #5, generics where TypeScript used conditional types), so upstream's contextSchema-type-inference fix (upstream #65, a TypeScript-conditional-type-only change with no runtime behavior) has no Go analog to port.
-- `CallModelInput.StateAccessor` persistence is guaranteed at every documented pause boundary (`awaiting_approval`, `awaiting_hitl`, `awaiting_client_tools`, and a resume that itself re-pauses) and at normal completion, matching upstream's `saveStateSafely` call sites for those cases. It is **not** yet checkpointed after every individual turn/tool-round the way upstream's `saveResponseToState`/`saveToolResultsToState` are: a genuine mid-run turn-level error (e.g. a transport failure) after an earlier turn in the *same* run already executed a tool does not persist that turn's work to the accessor before returning the error. This predates the 0.8.0 delta. Callers who need per-turn durability today should re-thread `ModelResult.State()` themselves after each call rather than relying solely on `StateAccessor`; per-turn incremental accessor saves are tracked as a follow-up.

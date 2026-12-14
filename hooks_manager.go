@@ -391,3 +391,11 @@ func (m *HooksManager) EmitPostModelCall(payload PostModelCallPayload, opts Emit
 }
 
 //#endregion
+
+func (m *HooksManager) OnDoomLoopDetected(entry HookEntry[DoomLoopDetectedPayload, DoomLoopDetectedResult]) func() {
+	return On(m, string(HookNameDoomLoopDetected), entry)
+}
+
+func (m *HooksManager) EmitDoomLoopDetected(payload DoomLoopDetectedPayload, opts EmitOptions) (EmitResult[DoomLoopDetectedResult, DoomLoopDetectedPayload], error) {
+	return emitTyped[DoomLoopDetectedPayload, DoomLoopDetectedResult](m, string(HookNameDoomLoopDetected), payload, opts)
+}

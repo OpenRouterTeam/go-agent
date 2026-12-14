@@ -6,7 +6,6 @@ import (
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
 	"github.com/OpenRouterTeam/go-sdk/models/components"
-	"github.com/OpenRouterTeam/go-sdk/models/operations"
 	"github.com/OpenRouterTeam/go-sdk/optionalnullable"
 )
 
@@ -97,15 +96,12 @@ func TestFinishReasonIsMatchesStepFinishReason(t *testing.T) {
 // without a test failing.
 func TestFinishReasonIsObservesRealRunStatus(t *testing.T) {
 	ctx := context.Background()
-	resp := components.OpenResponsesResult{
-		ID:         "resp_1",
-		Status:     components.OpenAIResponsesResponseStatusCompleted,
-		OutputText: openrouter.String("done"),
-	}
-	created := operations.CreateCreateResponsesResponseOpenResponsesResult(resp)
-	sender := &fakeSender{responses: []*operations.CreateResponsesResponse{&created}}
+	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
+	first := components.OpenResponsesResult{ID: "resp_1", Status: components.OpenAIResponsesResponseStatusCompleted, Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(call)}}
+	second := components.OpenResponsesResult{ID: "resp_2", Status: components.OpenAIResponsesResponseStatusCompleted, OutputText: openrouter.String("done")}
+	sender := twoTurnSender(first, second)
 
-	result, err := CallModel(ctx, sender, CallModelInput{Model: "openai/test", Input: "hi"})
+	result, err := CallModel(ctx, sender, CallModelInput{Model: "openai/test", Input: "hi", Tools: []Tool{searchTool(t)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,12 +109,12 @@ func TestFinishReasonIsObservesRealRunStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// m.steps is unexported with no public accessor; these tests are in-package,
-	// and Text() above already waited for the run to finish, so reading it here
-	// is safe and needs no production change.
+	// Steps are the executed tool rounds (upstream allToolExecutionRounds).
+	// m.steps is unexported with no public accessor; these tests are
+	// in-package, and Text() above already waited for the run to finish.
 	steps := result.steps
-	if len(steps) == 0 {
-		t.Fatal("expected at least one step")
+	if len(steps) != 1 {
+		t.Fatalf("expected one executed round, got %d", len(steps))
 	}
 	ok, err := FinishReasonIs(string(components.OpenAIResponsesResponseStatusCompleted))(ctx, steps)
 	if err != nil {
