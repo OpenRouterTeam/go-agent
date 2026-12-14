@@ -23,7 +23,7 @@ func persistResponseToState(t *testing.T, state ConversationState, resp componen
 func TestConversationStatePersistsFunctionCallBeforeOutput(t *testing.T) {
 	state := CreateInitialState()
 	fc := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	resp := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(fc)}}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{components.CreateOutputItemsFunctionCall(fc)}}
 	state = persistResponseToState(t, state, resp)
 	output := UnsentResultsToAPIFormat([]UnsentToolResult{{CallID: "call_1", Name: "search", Output: map[string]any{"ok": true}}})
 	state = AppendToMessages(state, output...)

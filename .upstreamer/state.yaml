@@ -1,9 +1,9 @@
 # Last upstream commit successfully ported AND verified AND eval-passed.
-# 680bceb ports @openrouter/agent 0.7.2 -> 0.8.0: HooksManager lifecycle
-# hooks (upstream #7/#67), versioned ConversationState serialization
-# (#66), PostModelCall telemetry + SessionEnd usage totals, default
-# final-answer directive for AllowFinalResponse (#68), and
-# awaiting_client_tools (#64). Eval verdict: PASS WITH WARNINGS — see
-# .upstreamer/eval-report.md.
+# 1a07d67 ports @openrouter/agent 0.8.0 -> 1.3.2: async tools (background /
+# deferred / task tool / agent tools), doom-loop detection, tool sets,
+# approval-gate and resume hardening, tool-choice relaxation, nextTurnParams,
+# toModelOutput, tool timeouts/concurrency, getUsage, non-completed-response
+# guard. MCP (packages/agent/src/mcp) not ported (contract scope). Eval
+# verdict: PASS WITH WARNINGS — see .upstreamer/eval-report.md.
 # Only scripts/upstream runs should change this.
-upstream_commit: 680bceb4598f228d3e2ec58e2416e4335cdff059
+upstream_commit: 1a07d67cac07b3a2b1654fa2c871faca7618f781

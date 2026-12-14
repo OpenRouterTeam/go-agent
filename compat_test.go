@@ -8,7 +8,7 @@ import (
 )
 
 func TestFormatCompatibilityCarriesMetadataAndUnsupportedContent(t *testing.T) {
-	resp := components.OpenResponsesResult{ID: "resp_1", Model: "model", OutputText: openrouter.String("hi")}
+	resp := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Model: "model", OutputText: openrouter.String("hi")}
 	msg, err := ToClaudeMessage(resp)
 	if err != nil {
 		t.Fatalf("ToClaudeMessage: %v", err)
@@ -200,6 +200,7 @@ func TestToChatMessageCarriesTextToolCallsAndMetadata(t *testing.T) {
 func TestToChatMessageFeedsBackThroughFromChatMessages(t *testing.T) {
 	call := components.OutputFunctionCallItem{CallID: "c1", Name: "search", Arguments: `{"query":"go"}`}
 	resp := components.OpenResponsesResult{
+		Status:     components.OpenAIResponsesResponseStatusCompleted,
 		ID:         "resp_1",
 		OutputText: openrouter.String("calling"),
 		Output:     []components.OutputItems{components.CreateOutputItemsFunctionCall(call)},
@@ -351,5 +352,198 @@ func TestClaudeToFromRoundTripLossless(t *testing.T) {
 	}
 	if GetUnsupportedContentSummary(cm)["openresponses_output_item"] == 0 {
 		t.Fatalf("GetUnsupportedContentSummary should count the carrier")
+	}
+}
+
+// assertChatFunctionCall asserts item is a completed function_call with the given
+// fields, matching upstream fromChatMessages output (#11/#93).
+func assertChatFunctionCall(t *testing.T, item components.InputsUnion1, id, name, args string) {
+	t.Helper()
+	fc := item.FunctionCallItem
+	if fc == nil {
+		t.Fatalf("expected function_call item, got %#v", item)
+	}
+	if fc.Type != components.FunctionCallItemTypeFunctionCall || fc.ID != id || fc.CallID != id || fc.Name != name || fc.Arguments != args {
+		t.Fatalf("function_call = %+v, want id/call_id=%q name=%q arguments=%q", fc, id, name, args)
+	}
+	if fc.Status == nil || *fc.Status != components.ToolCallStatusCompleted {
+		t.Fatalf("function_call status = %v, want completed", fc.Status)
+	}
+}
+
+func assertChatMessage(t *testing.T, item components.InputsUnion1, role, text string) {
+	t.Helper()
+	got, ok := roleOfInput(item)
+	if !ok || got != role {
+		t.Fatalf("expected %s message, got %#v", role, item)
+	}
+	content, ok := item.EasyInputMessage.Content.GetOrZero()
+	if !ok || content.Str == nil || *content.Str != text {
+		t.Fatalf("message content = %#v, want %q", content, text)
+	}
+}
+
+func TestFromChatMessagesNullContentToolCallEmitsOnlyFunctionCall(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{
+		{Role: "user", Content: "What is the weather in Paris?"},
+		{Role: "assistant", Content: nil, ToolCalls: []ParsedToolCall{{ID: "call_123", Name: "get_weather", RawArgs: `{"location":"Paris"}`}}},
+		{Role: "tool", Content: "Sunny, 22C", ToolCallID: "call_123"},
+	})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 items, got %d: %#v", len(items), items)
+	}
+	assertChatMessage(t, items[0], "user", "What is the weather in Paris?")
+	assertChatFunctionCall(t, items[1], "call_123", "get_weather", `{"location":"Paris"}`)
+	out := items[2].FunctionCallOutputItem
+	if out == nil || out.CallID != "call_123" || out.Output.Str == nil || *out.Output.Str != "Sunny, 22C" {
+		t.Fatalf("function_call_output = %#v", items[2])
+	}
+}
+
+func TestFromChatMessagesEmptyStringContentToolCallOmitsMessage(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{{Role: "assistant", Content: "", ToolCalls: []ParsedToolCall{{CallID: "c1", Name: "t", RawArgs: `{}`}}}})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected only the function_call item, got %#v", items)
+	}
+	assertChatFunctionCall(t, items[0], "c1", "t", `{}`)
+}
+
+func TestFromChatMessagesTextAndToolCallsEmitsMessageThenFunctionCall(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{{Role: "assistant", Content: "Let me check the weather for you.", ToolCalls: []ParsedToolCall{{ID: "call_456", Name: "get_weather", RawArgs: `{"location":"London"}`}}}})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %#v", items)
+	}
+	assertChatMessage(t, items[0], "assistant", "Let me check the weather for you.")
+	assertChatFunctionCall(t, items[1], "call_456", "get_weather", `{"location":"London"}`)
+}
+
+func TestFromChatMessagesParallelToolCalls(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{{Role: "assistant", ToolCalls: []ParsedToolCall{
+		{ID: "call_a", Name: "get_weather", RawArgs: `{"location":"Paris"}`},
+		{ID: "call_b", Name: "get_time", RawArgs: `{"tz":"UTC"}`},
+	}}})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 function_call items, got %#v", items)
+	}
+	assertChatFunctionCall(t, items[0], "call_a", "get_weather", `{"location":"Paris"}`)
+	assertChatFunctionCall(t, items[1], "call_b", "get_time", `{"tz":"UTC"}`)
+}
+
+func TestFromChatMessagesDoesNotReStringifyArguments(t *testing.T) {
+	for name, call := range map[string]ParsedToolCall{
+		"raw_args":      {ID: "call_raw", Name: "noop", RawArgs: `{"a":1}`},
+		"string_args":   {ID: "call_raw", Name: "noop", Arguments: `{"a":1}`},
+		"structured":    {ID: "call_raw", Name: "noop", Arguments: map[string]any{"a": 1}},
+		"raw_preferred": {ID: "call_raw", Name: "noop", RawArgs: `{"a":1}`, Arguments: map[string]any{"a": 2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			items, err := FromChatMessages([]ChatMessage{{Role: "assistant", ToolCalls: []ParsedToolCall{call}}})
+			if err != nil {
+				t.Fatalf("FromChatMessages: %v", err)
+			}
+			if len(items) != 1 {
+				t.Fatalf("expected 1 item, got %#v", items)
+			}
+			assertChatFunctionCall(t, items[0], "call_raw", "noop", `{"a":1}`)
+		})
+	}
+}
+
+func TestFromChatMessagesEmptyToolCallsEmitsNothingExtra(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{{Role: "assistant", Content: "No tools needed.", ToolCalls: []ParsedToolCall{}}})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %#v", items)
+	}
+	assertChatMessage(t, items[0], "assistant", "No tools needed.")
+}
+
+func TestFromChatMessagesEmptyAssistantWithoutToolCallsIsKept(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{{Role: "assistant", Content: nil}})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected empty assistant message to round-trip, got %#v", items)
+	}
+	assertChatMessage(t, items[0], "assistant", "")
+}
+
+// TestFromChatMessagesFullConversationOrder mirrors upstream #41: the output
+// is a valid callModel input sequence in source order.
+func TestFromChatMessagesFullConversationOrder(t *testing.T) {
+	items, err := FromChatMessages([]ChatMessage{
+		{Role: "system", Content: "You are helpful."},
+		{Role: "user", Content: "Hi"},
+		{Role: "assistant", ToolCalls: []ParsedToolCall{{ID: "call_typed", Name: "get_weather", RawArgs: `{}`}}},
+		{Role: "tool", Content: "ok", ToolCallID: "call_typed"},
+	})
+	if err != nil {
+		t.Fatalf("FromChatMessages: %v", err)
+	}
+	if len(items) != 4 {
+		t.Fatalf("expected 4 items, got %#v", items)
+	}
+	assertChatMessage(t, items[0], "system", "You are helpful.")
+	assertChatMessage(t, items[1], "user", "Hi")
+	assertChatFunctionCall(t, items[2], "call_typed", "get_weather", `{}`)
+	if items[3].FunctionCallOutputItem == nil || items[3].FunctionCallOutputItem.CallID != "call_typed" {
+		t.Fatalf("expected function_call_output, got %#v", items[3])
+	}
+}
+
+func TestIsClaudeStyleMessagesStructural(t *testing.T) {
+	toolResult := map[string]any{"type": ClaudeContentBlockTypeToolResult}
+	cases := []struct {
+		name  string
+		input any
+		want  bool
+	}{
+		{"string", "hello", false},
+		{"nil", nil, false},
+		{"number", 42, false},
+		{"object", map[string]any{"role": "user"}, false},
+		{"empty", []any{}, false},
+		{"empty typed", []ClaudeMessage{}, false},
+		{"typed", []ClaudeMessage{{Role: "user", Content: []ClaudeContentBlock{{Type: "text", Text: "hi"}}}}, true},
+		{"tool_result", []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "x", "content": "ok"}}}}, true},
+		{"image with source", []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "abc"}}}}}, true},
+		{"image without source", []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image"}}}}, false},
+		{"image non-object source", []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image", "source": "base64"}}}}, false},
+		{"tool_use string id", []any{map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "toolu_1", "name": "x", "input": map[string]any{}}}}}, true},
+		{"tool_use non-string id", []any{map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": 123}}}}, false},
+		{"plain string content", []any{map[string]any{"role": "user", "content": "hello"}, map[string]any{"role": "assistant", "content": "hi there"}}, false},
+		{"system role", []any{map[string]any{"role": "system", "content": []any{toolResult}}}, false},
+		{"developer role", []any{map[string]any{"role": "developer", "content": []any{toolResult}}}, false},
+		{"tool role", []any{map[string]any{"role": "tool", "content": []any{map[string]any{"type": "image", "source": map[string]any{}}}}}, false},
+		{"skips non-record and roleless", []any{"not-a-message", map[string]any{"content": []any{toolResult}}, map[string]any{"role": "user", "content": []any{toolResult}}}, true},
+		{"skips top-level type", []any{map[string]any{"role": "user", "type": "message", "content": []any{toolResult}}}, false},
+		{"plain text blocks", []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "hello"}}}}, false},
+		{"non-record blocks", []any{map[string]any{"role": "user", "content": []any{"just-a-string", nil, 42}}}, false},
+		{"later message", []any{map[string]any{"role": "user", "content": "hello"}, map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "toolu_9", "name": "x", "input": map[string]any{}}}}}, true},
+		{"map slice", []map[string]any{{"role": "user", "content": []any{toolResult}}}, true},
+		{"json", []byte(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"x"}]}]`), true},
+		{"json system", []byte(`[{"role":"system","content":[{"type":"tool_result"}]}]`), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsClaudeStyleMessages(tc.input); got != tc.want {
+				t.Fatalf("IsClaudeStyleMessages(%v) = %v, want %v", tc.input, got, tc.want)
+			}
+		})
 	}
 }

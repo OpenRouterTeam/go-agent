@@ -156,6 +156,12 @@ func UpdateState(state ConversationState, mutate func(*ConversationState)) Conve
 	copyState.Messages = append([]components.InputsUnion1{}, state.Messages...)
 	copyState.PendingToolCalls = append([]ParsedToolCall{}, state.PendingToolCalls...)
 	copyState.UnsentToolResults = append([]UnsentToolResult{}, state.UnsentToolResults...)
+	if state.PendingAsyncTools != nil {
+		copyState.PendingAsyncTools = append([]PendingAsyncTool{}, state.PendingAsyncTools...)
+	}
+	if state.SettledAsyncCallIDs != nil {
+		copyState.SettledAsyncCallIDs = append([]string{}, state.SettledAsyncCallIDs...)
+	}
 	mutate(&copyState)
 	copyState.UpdatedAt = time.Now().UnixMilli()
 	return copyState
@@ -165,12 +171,33 @@ func AppendToMessages(state ConversationState, items ...components.InputsUnion1)
 	return UpdateState(state, func(s *ConversationState) { s.Messages = append(s.Messages, items...) })
 }
 
+// ToolRequiresApproval reports whether call needs human approval. A
+// call-level check always takes precedence; it receives the call with
+// arguments decoded through the tool's input type when they decode, and the
+// raw call otherwise. A tool-level predicate sees the decoded arguments and
+// fails closed (approval required) when they do not decode (upstream #94).
 func ToolRequiresApproval(ctx context.Context, t Tool, call ParsedToolCall, turn TurnContext, callLevel ToolApprovalCheck) (bool, error) {
-	if IsServerTool(t) {
+	if t != nil && IsServerTool(t) {
 		return false, nil
 	}
 	if callLevel != nil {
+		if rt := runtimeOf(t); rt != nil && !isRawStringArgs(call) {
+			if _, parsed, err := rt.parseToolArgs(callArgsValue(call)); err == nil && parsed != nil {
+				normalized := call
+				normalized.Arguments = parsed
+				normalized.RawArgs = ""
+				return callLevel(ctx, normalized, turn)
+			}
+		}
 		return callLevel(ctx, call, turn)
+	}
+	if t == nil {
+		return false, nil
+	}
+	if isRawStringArgs(call) {
+		if rt := runtimeOf(t); rt != nil && rt.approvalIsFunc() {
+			return true, nil
+		}
 	}
 	return t.RequiresApproval(ctx, call, turn)
 }
@@ -178,7 +205,7 @@ func ToolRequiresApproval(ctx context.Context, t Tool, call ParsedToolCall, turn
 func PartitionToolCalls(ctx context.Context, tools []Tool, calls []ParsedToolCall, turn TurnContext, callLevel ToolApprovalCheck) (approved []ParsedToolCall, pending []ParsedToolCall, err error) {
 	for _, call := range calls {
 		t := FindToolByName(tools, call.Name)
-		if t == nil {
+		if t == nil && callLevel == nil {
 			approved = append(approved, call)
 			continue
 		}
@@ -216,6 +243,11 @@ func UnsentResultsToAPIFormatWithError(results []UnsentToolResult) ([]components
 		out := r.Output
 		if r.Error != "" {
 			out = map[string]any{"error": r.Error}
+		}
+		if contentItems, ok := out.([]ToolOutputContentItem); ok && r.Error == "" {
+			item := components.FunctionCallOutputItem{CallID: r.CallID, Output: components.CreateFunctionCallOutputItemOutputUnion2ArrayOfFunctionCallOutputItemOutputUnion1(contentItems), Type: components.FunctionCallOutputItemTypeFunctionCallOutputFunctionCallOutput}
+			items = append(items, components.CreateInputsUnion1FunctionCallOutputItem(item))
+			continue
 		}
 		var s string
 		if str, ok := out.(string); ok {

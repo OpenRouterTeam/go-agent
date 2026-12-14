@@ -23,7 +23,7 @@ import (
 // emptyFinalResponse has neither Output items nor OutputText, which is what
 // isEmptyFinalResponse treats as "the model returned nothing".
 func emptyFinalResponse(id string) components.OpenResponsesResult {
-	return components.OpenResponsesResult{ID: id}
+	return components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: id}
 }
 
 // TestEmptyFinalResponseTriggersRetryWithToolChoiceNone asserts that when a tool
@@ -36,11 +36,11 @@ func TestEmptyFinalResponseTriggersRetryWithToolChoiceNone(t *testing.T) {
 	}})
 
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	toolTurn := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	toolTurn := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(call),
 	}}
 	empty := emptyFinalResponse("resp_2")
-	recovered := components.OpenResponsesResult{ID: "resp_3", OutputText: openrouter.String("recovered answer")}
+	recovered := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_3", OutputText: openrouter.String("recovered answer")}
 
 	createdTool := operations.CreateCreateResponsesResponseOpenResponsesResult(toolTurn)
 	createdEmpty := operations.CreateCreateResponsesResponseOpenResponsesResult(empty)
@@ -89,7 +89,7 @@ func TestStrictFinalResponseSkipsRetry(t *testing.T) {
 	}})
 
 	call := components.OutputFunctionCallItem{CallID: "call_1", Name: "search", Arguments: `{"query":"go"}`}
-	toolTurn := components.OpenResponsesResult{ID: "resp_1", Output: []components.OutputItems{
+	toolTurn := components.OpenResponsesResult{Status: components.OpenAIResponsesResponseStatusCompleted, ID: "resp_1", Output: []components.OutputItems{
 		components.CreateOutputItemsFunctionCall(call),
 	}}
 	empty := emptyFinalResponse("resp_2")

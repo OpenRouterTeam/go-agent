@@ -20,6 +20,15 @@ type ToolExecuteContext struct {
 	Shared   map[string]any
 	Store    *ToolContextStore
 	Emit     func(any)
+	// CallID is the id of the tool call being executed.
+	CallID string
+	// ConversationID is the conversation id when a state is configured;
+	// deferred tools typically hand it to the external system so its
+	// webhook can locate the conversation to resume.
+	ConversationID string
+
+	contextSchema map[string]any
+	sharedSchema  map[string]any
 }
 
 func ConvertToolToAPI(t Tool) components.ResponsesRequestToolUnion { return t.ToAPITool() }
@@ -55,12 +64,71 @@ func ExecuteTool(ctx context.Context, t Tool, call ParsedToolCall, execCtx ToolE
 		raw = b
 	}
 	execCtx.ToolCall = call
+	if execCtx.CallID == "" {
+		execCtx.CallID = call.CallID
+	}
 	result, err := exec.Execute(ctx, raw, execCtx)
 	if err != nil {
 		return result, err
 	}
 	result.Source = source
 	return result, nil
+}
+
+// callRawArgs returns the JSON encoding of a call's arguments.
+func callRawArgs(call ParsedToolCall) (json.RawMessage, error) {
+	if s, ok := call.Arguments.(string); ok && call.RawArgs == s {
+		return json.RawMessage(s), nil
+	}
+	if call.Arguments != nil {
+		b, err := json.Marshal(call.Arguments)
+		if err != nil {
+			return nil, fmt.Errorf("marshal tool arguments for %s: %w", call.Name, err)
+		}
+		return b, nil
+	}
+	if call.RawArgs != "" {
+		return json.RawMessage(call.RawArgs), nil
+	}
+	return json.RawMessage("{}"), nil
+}
+
+// isRawStringArgs reports whether the call's arguments are the raw string the
+// model produced as invalid JSON.
+func isRawStringArgs(call ParsedToolCall) bool {
+	s, ok := call.Arguments.(string)
+	if !ok {
+		return false
+	}
+	return !json.Valid([]byte(s)) || call.RawArgs == s && !json.Valid([]byte(call.RawArgs))
+}
+
+// FindDuplicateClientToolName returns the first client tool name that
+// appears more than once ("" when names are unique). Server tools are
+// skipped.
+func FindDuplicateClientToolName(tools []Tool) string {
+	seen := map[string]bool{}
+	for _, t := range tools {
+		if t == nil || IsServerTool(t) {
+			continue
+		}
+		name := t.ToolName()
+		if seen[name] {
+			return name
+		}
+		seen[name] = true
+	}
+	return ""
+}
+
+// AssertUniqueClientToolNames returns an error when two client tools share a
+// name: calls are dispatched by name, so a duplicate would let whichever tool
+// is listed first receive arguments meant for the other (upstream #162).
+func AssertUniqueClientToolNames(tools []Tool) error {
+	if name := FindDuplicateClientToolName(tools); name != "" {
+		return fmt.Errorf("duplicate tool name %q: every tool passed to CallModel must have a unique name. Rename one, or use a name prefix when combining MCP tools with local tools", name)
+	}
+	return nil
 }
 
 func SanitizeSchema(schema map[string]any) map[string]any {
@@ -98,8 +166,53 @@ func ValidateAgainstSchema(raw json.RawMessage, schema map[string]any) error {
 }
 
 func validateValue(value any, schema map[string]any, path string, requireRequired bool) error {
-	if schema == nil {
+	return validateValueIn(value, schema, schema, path, requireRequired, 0)
+}
+
+// resolveLocalRef resolves a local "#/$defs/X" or "#/definitions/X" $ref
+// against root.
+func resolveLocalRef(ref string, root map[string]any) map[string]any {
+	for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
+		if strings.HasPrefix(ref, prefix) {
+			defs, _ := root[strings.TrimSuffix(strings.TrimPrefix(prefix, "#/"), "/")].(map[string]any)
+			def, _ := defs[strings.TrimPrefix(ref, prefix)].(map[string]any)
+			return def
+		}
+	}
+	return nil
+}
+
+func jsonValueEqual(a, b any) bool {
+	ab, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && string(ab) == string(bb)
+}
+
+func validateValueIn(value any, schema map[string]any, root map[string]any, path string, requireRequired bool, depth int) error {
+	if schema == nil || depth > 32 {
 		return nil
+	}
+	if ref, ok := schema["$ref"].(string); ok {
+		if target := resolveLocalRef(ref, root); target != nil {
+			if err := validateValueIn(value, target, root, path, requireRequired, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	if enum, ok := schema["enum"].([]any); ok {
+		matched := false
+		for _, candidate := range enum {
+			if jsonValueEqual(value, candidate) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("%s: value is not one of the allowed enum values", path)
+		}
+	}
+	if c, ok := schema["const"]; ok && !jsonValueEqual(value, c) {
+		return fmt.Errorf("%s: value does not equal the schema const", path)
 	}
 	if typ, _ := schema["type"].(string); typ != "" {
 		switch typ {
@@ -122,7 +235,7 @@ func validateValue(value any, schema map[string]any, path string, requireRequire
 			for k, prop := range props {
 				if child, exists := m[k]; exists {
 					if propMap, ok := prop.(map[string]any); ok {
-						if err := validateValue(child, propMap, path+"."+k, true); err != nil {
+						if err := validateValueIn(child, propMap, root, path+"."+k, true, depth+1); err != nil {
 							return err
 						}
 					}
@@ -152,7 +265,7 @@ func validateValue(value any, schema map[string]any, path string, requireRequire
 			}
 			if itemSchema, ok := schema["items"].(map[string]any); ok {
 				for i, child := range arr {
-					if err := validateValue(child, itemSchema, fmt.Sprintf("%s[%d]", path, i), true); err != nil {
+					if err := validateValueIn(child, itemSchema, root, fmt.Sprintf("%s[%d]", path, i), true, depth+1); err != nil {
 						return err
 					}
 				}

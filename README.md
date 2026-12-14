@@ -75,6 +75,10 @@ Additional consumers include `Response`, `FullResponsesStream`, `ReasoningStream
 - Manual tools set `Manual: true` or omit executable callbacks; they are surfaced as pending calls instead of auto-executed.
 - HITL tools use `OnToolCalled`; returning `proceed=false` pauses the agent with pending calls. `OnResponseReceived` rewrites fresh human-supplied tool outputs before the next Responses request.
 - Server tools wrap SDK `components.ResponsesRequestToolUnion` values and are passed through to OpenRouter.
+- Unified `Run` tools take a `Lifecycle`: `sync` (default) runs in the round; `background` keeps the loop going past a grace window (the model gets a pending placeholder and the result arrives later as a `tool_task_result` message); `deferred` parks the call on durable external work via `rc.Defer(taskID)` and pauses the run with `ConversationStatusAwaitingAsyncTools` until the tool's `Resolve` / `Fail` / `Cancel` (or `ResumeToolResults`) delivers the result — possibly from another process. Long-running tools get one universal `task` tool the model can use to check, steer, fetch, or cancel tasks; `ModelResult.AsyncTasks`, `CancelTask`, `SendToTask`, and `QueueUserMessage` give the same control in code.
+- `NewAgentTool` builds a subagent tool whose work is a child `CallModel` run, delivered as a background task.
+
+`ToolConfig` also supports `ToModelOutput` (map outputs to content items), `NextTurnParams` (change the next request's model, instructions, `toolChoice`, …), `Timeout` / `MaxConcurrency`, `Strict`, `WireInputSchema`, `ContextSchema`, and `LoopKey`. Tool names must be unique; `CallModelInput.ActiveTools` (or `CreateToolSet`) narrows which tools are sent and executable.
 
 Tool input schemas are generated from Go structs with `invopop/jsonschema`, sanitized to remove upstream-internal `~` keys, and checked before execution. Dynamic `map[string]any` remains available at JSON boundaries.
 
@@ -86,13 +90,15 @@ Use `SerializeConversationState` / `DeserializeConversationState` for a versione
 
 ## Stop Conditions
 
-Use `StepCountIs`, `HasToolCall`, `MaxTokensUsed`, `MaxCost`, `FinishReasonIs`, and `IsStopConditionMet`. Multiple stop conditions are ORed, matching the TypeScript package. `MaxTokensUsed` compares cumulative `total_tokens` only.
+Use `StepCountIs`, `HasToolCall`, `MaxTokensUsed`, `MaxCost`, `FinishReasonIs`, and `IsStopConditionMet`. Multiple stop conditions are ORed, matching the TypeScript package; steps are the executed tool rounds. `MaxTokensUsed` compares cumulative `total_tokens` only. `ModelResult.Usage` reports aggregate token/cost usage across every model call of a run.
+
+Set `CallModelInput.DoomLoop` to `true` (or a `DoomLoopConfig`) to detect runs that repeat identical tool calls or text; the graduated ladder observes, steers, escalates, blocks, and finally stops the run (`ModelResult.DoomLoopVerdict`).
 
 `AllowFinalResponse` is **default-on**: when a stop condition halts the loop mid-tool-call, go-agent executes the pending tool calls and issues one more request with `tool_choice: "none"` (tools stay in the request so the prompt-cache prefix survives) so the run ends with a natural-language answer. Omitting the option, or setting it to `true`, appends `agent.DefaultFinalResponseDirective` as a final user message; a non-empty string overrides that wording; `""` forbids tool calls without appending any message; `false` disables the forced final turn entirely.
 
 ## Lifecycle Hooks
 
-`HooksManager` (`agent.NewHooksManager`) supports the nine built-in lifecycle hooks — `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `PermissionRequest`, `SessionStart`, `SessionEnd`, and `PostModelCall` — plus fully custom hooks via the generic `agent.On`/`agent.Emit`. Register handlers with the typed `OnXxx` methods (e.g. `manager.OnPreToolUse(...)`) and pass the manager on `CallModelInput.Hooks`:
+`HooksManager` (`agent.NewHooksManager`) supports the ten built-in lifecycle hooks — `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `PermissionRequest`, `SessionStart`, `SessionEnd`, `PostModelCall`, and `DoomLoopDetected` — plus fully custom hooks via the generic `agent.On`/`agent.Emit`. Register handlers with the typed `OnXxx` methods (e.g. `manager.OnPreToolUse(...)`) and pass the manager on `CallModelInput.Hooks`:
 
 ```go
 hooks := agent.NewHooksManager()

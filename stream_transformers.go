@@ -32,7 +32,37 @@ func ExtractTextFromResponse(resp components.OpenResponsesResult) string {
 	return b.String()
 }
 
+// IsResponseCompleted reports whether resp finished with status
+// "completed" — the only status whose tool calls are eligible for execution.
+func IsResponseCompleted(resp components.OpenResponsesResult) bool {
+	return resp.Status == components.OpenAIResponsesResponseStatusCompleted
+}
+
+// ResponseHasToolCalls reports whether a completed response carries at least
+// one function_call. A non-completed response (incomplete — e.g. truncated
+// at max_output_tokens — failed, cancelled, in_progress, …) returns false
+// even when its output carries function_call items (upstream #125/#177).
+func ResponseHasToolCalls(resp components.OpenResponsesResult) bool {
+	if !IsResponseCompleted(resp) {
+		return false
+	}
+	for _, item := range resp.Output {
+		if item.OutputFunctionCallItem != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractToolCallsFromResponse extracts the function calls of a completed
+// response. Non-completed responses yield no tool calls (upstream #177). A
+// call whose arguments are not valid JSON is kept with Arguments set to the
+// raw argument string, so the engine can answer it with a parse-error output
+// rather than silently dropping it.
 func ExtractToolCallsFromResponse(resp components.OpenResponsesResult) []ParsedToolCall {
+	if !IsResponseCompleted(resp) {
+		return nil
+	}
 	var calls []ParsedToolCall
 	for _, item := range resp.Output {
 		if item.OutputFunctionCallItem == nil {
@@ -41,7 +71,7 @@ func ExtractToolCallsFromResponse(resp components.OpenResponsesResult) []ParsedT
 		fc := item.OutputFunctionCallItem
 		raw, args, err := ParseToolArguments(fc.Arguments)
 		if err != nil {
-			continue
+			args = fc.Arguments
 		}
 		id := fc.CallID
 		if id == "" && fc.ID != nil {

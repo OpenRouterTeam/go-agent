@@ -16,11 +16,20 @@ const (
 	ToolTypeManual    ToolType = "manual"
 	ToolTypeHITL      ToolType = "hitl"
 	ToolTypeServer    ToolType = "server"
+	// ToolTypeUnified is a `Run`-based tool (upstream's unified tool kind,
+	// lifecycle sync / background / deferred).
+	ToolTypeUnified ToolType = "unified"
 )
 
 type ToolApprovalCheck func(context.Context, ParsedToolCall, TurnContext) (bool, error)
 type ToModelOutputFunction func(any) (any, error)
-type ToModelOutputResult struct{ Output any }
+
+// ToModelOutputResult is what a ToModelOutput mapper returns: content items
+// passed directly as the function_call_output (upstream `{type: 'content',
+// value}`). A nil Value falls back to the JSON-encoded output.
+type ToModelOutputResult struct {
+	Value []ToolOutputContentItem
+}
 
 type Tool interface {
 	ToolName() string
@@ -103,6 +112,10 @@ type ResponseStreamEvent struct {
 	Response *components.OpenResponsesResult `json:"response,omitempty"`
 	Event    *components.StreamEvents        `json:"event,omitempty"`
 	Text     string                          `json:"text,omitempty"`
+	// Tool carries tool events (tool.preliminary, tool.result,
+	// tool.call.output, tool.async_started, tool.async_settled) on the full
+	// stream, mirroring upstream's turn broadcaster.
+	Tool *ToolStreamEvent `json:"tool,omitempty"`
 }
 
 type EnhancedResponseStreamEvent = ResponseStreamEvent
@@ -117,16 +130,32 @@ type ToolStreamEvent struct {
 	Output any        `json:"output,omitempty"`
 	Error  string     `json:"error,omitempty"`
 	Turn   int        `json:"turn,omitempty"`
+	// Async-task fields (tool.async_started / tool.async_settled).
+	TaskID string `json:"task_id,omitempty"`
+	Mode   string `json:"mode,omitempty"`
+	Ack    any    `json:"ack,omitempty"`
+	Status string `json:"status,omitempty"`
+	// Delivery reports how a settled async result reached the model:
+	// "injected", "pending_resume", or "dropped".
+	Delivery string `json:"delivery,omitempty"`
 }
 
 type ChatStreamEvent = ResponseStreamEvent
 
+// ParsedToolCall is one function call extracted from a response. When the
+// model produced invalid JSON, Arguments holds the raw argument string (and
+// the engine answers the call with a parse-error output instead of running
+// it), mirroring upstream.
 type ParsedToolCall struct {
 	ID        string
 	CallID    string
 	Name      string
 	Arguments any
 	RawArgs   string
+	// PreToolUseApplied marks a pending call whose Arguments already carry
+	// the PreToolUse hook's effective input, so a resume does not apply the
+	// hook twice (upstream PendingToolCall.preToolUseApplied, #94).
+	PreToolUseApplied bool `json:",omitempty"`
 }
 
 type TypedToolCall = ParsedToolCall
@@ -155,8 +184,13 @@ type UnsentToolResult struct {
 	Error  string
 }
 
+// PartialResponse is the partial response data captured when a run is
+// interrupted via state (InterruptedBy): the response text and its tool
+// calls (upstream partialResponse), plus the full response.
 type PartialResponse struct {
-	Response components.OpenResponsesResult
+	Response  components.OpenResponsesResult
+	Text      string
+	ToolCalls []ParsedToolCall
 }
 
 type Warning struct{ Message string }
@@ -178,6 +212,14 @@ type TurnContext struct {
 	ToolCall      *components.OutputFunctionCallItem
 	NumberOfTurns int
 	TurnRequest   *components.ResponsesRequest
+	// ToolCallStatus is set on task-tool check calls only: the lifecycle
+	// status of the task being checked.
+	ToolCallStatus ToolTaskStatus
+	// AccumulatedYieldedEvents is set on check calls only: every retained
+	// log entry's data, oldest first.
+	AccumulatedYieldedEvents []any
+	// Task is set on check calls only: a façade over the task being checked.
+	Task ToolTaskHandle
 }
 
 type ConversationStatus string
@@ -197,7 +239,11 @@ const (
 	// Distinct from ConversationStatusAwaitingHITL — HITL tools have an
 	// OnToolCalled hook, manual tools do not (upstream #64).
 	ConversationStatusAwaitingClientTools ConversationStatus = "awaiting_client_tools"
-	ConversationStatusInProgress          ConversationStatus = "in_progress"
+	// ConversationStatusAwaitingAsyncTools means deferred tools started
+	// durable external tasks; the run resumes once they are resolved via the
+	// tool's Resolve/Fail/Cancel methods or ResumeToolResults (upstream #90).
+	ConversationStatusAwaitingAsyncTools ConversationStatus = "awaiting_async_tools"
+	ConversationStatusInProgress         ConversationStatus = "in_progress"
 )
 
 // ConversationStateVersion is the current supported ConversationState
@@ -215,13 +261,26 @@ type ConversationState struct {
 	ID                 string
 	Messages           []components.InputsUnion1
 	PreviousResponseID *string
-	PendingToolCalls   []ParsedToolCall
-	UnsentToolResults  []UnsentToolResult
-	PartialResponse    *PartialResponse
-	InterruptedBy      *string
-	Status             ConversationStatus
-	CreatedAt          int64
-	UpdatedAt          int64
+	// ConsumedForcedToolChoiceKey is the canonical key of the forced
+	// tool_choice most recently consumed by the active logical run, kept
+	// across pauses so an unchanged forced choice stays relaxed after resume
+	// (upstream #100).
+	ConsumedForcedToolChoiceKey string `json:",omitempty"`
+	PendingToolCalls            []ParsedToolCall
+	UnsentToolResults           []UnsentToolResult
+	PartialResponse             *PartialResponse
+	InterruptedBy               *string
+	// DoomLoop is the doom-loop detector state (additive within v1).
+	DoomLoop *DoomLoopSerializedState `json:",omitempty"`
+	// PendingAsyncTools are async tool tasks whose placeholder was sent but
+	// whose real result has not been delivered (additive within v1).
+	PendingAsyncTools []PendingAsyncTool `json:",omitempty"`
+	// SettledAsyncCallIDs is the at-most-once guard against replayed
+	// resolutions (additive within v1).
+	SettledAsyncCallIDs []string `json:",omitempty"`
+	Status              ConversationStatus
+	CreatedAt           int64
+	UpdatedAt           int64
 }
 
 type StateAccessor interface {
