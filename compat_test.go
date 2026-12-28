@@ -201,6 +201,7 @@ func TestToChatMessageFeedsBackThroughFromChatMessages(t *testing.T) {
 	call := components.OutputFunctionCallItem{CallID: "c1", Name: "search", Arguments: `{"query":"go"}`}
 	resp := components.OpenResponsesResult{
 		ID:         "resp_1",
+		Status:     components.OpenAIResponsesResponseStatusCompleted,
 		OutputText: openrouter.String("calling"),
 		Output:     []components.OutputItems{components.CreateOutputItemsFunctionCall(call)},
 	}

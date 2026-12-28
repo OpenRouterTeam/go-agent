@@ -185,7 +185,7 @@ func FromClaudeMessages(messages []ClaudeMessage) ([]components.InputsUnion1, er
 				if err != nil {
 					return nil, fmt.Errorf("marshal claude tool_use input for %q: %w", block.Name, err)
 				}
-				out = append(out, components.CreateInputsUnion1FunctionCallItem(components.FunctionCallItem{ID: block.ID, CallID: block.ID, Name: block.Name, Arguments: string(args), Type: components.FunctionCallItemTypeFunctionCall}))
+				out = append(out, components.CreateInputsUnion1FunctionCallItem(components.FunctionCallItem{ID: block.ID, CallID: block.ID, Name: block.Name, Arguments: string(args), Status: components.ToolCallStatusCompleted.ToPointer(), Type: components.FunctionCallItemTypeFunctionCall}))
 			case "tool_result":
 				result, err := contentToStringWithError(block.Content)
 				if err != nil {

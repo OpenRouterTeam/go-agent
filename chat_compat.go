@@ -23,7 +23,9 @@ func ToChatMessage(resp components.OpenResponsesResult) ChatMessage {
 }
 
 // FromChatMessages converts OpenAI Chat-style messages into OpenRouter input
-// items. It returns an error rather than degrading an encoding failure into a
+// items. An assistant message's tool calls become function_call items after its
+// text; the message item itself is omitted when it has tool calls but no
+// content. It returns an error rather than degrading an encoding failure into a
 // fallback value, matching the contract's errors-are-values rule.
 func FromChatMessages(messages []ChatMessage) ([]components.InputsUnion1, error) {
 	out := []components.InputsUnion1{}
@@ -36,24 +38,50 @@ func FromChatMessages(messages []ChatMessage) ([]components.InputsUnion1, error)
 			out = append(out, components.CreateInputsUnion1FunctionCallOutputItem(components.FunctionCallOutputItem{CallID: m.ToolCallID, Output: components.CreateFunctionCallOutputItemOutputUnion2Str(result), Type: components.FunctionCallOutputItemTypeFunctionCallOutputFunctionCallOutput}))
 			continue
 		}
-		if text, ok := m.Content.(string); ok {
-			out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Str(text)))
-		} else {
-			out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Any(m.Content)))
+		var toolCalls []ParsedToolCall
+		if m.Role == "assistant" {
+			toolCalls = m.ToolCalls
 		}
-		for _, call := range m.ToolCalls {
-			args := call.RawArgs
-			if args == "" && call.Arguments != nil {
-				b, err := json.Marshal(call.Arguments)
-				if err != nil {
-					return nil, fmt.Errorf("marshal chat tool arguments for %q: %w", call.Name, err)
-				}
-				args = string(b)
+		// Nil content is an empty message, not a null one. An empty message is
+		// dropped only when tool calls take its place.
+		content := m.Content
+		if content == nil {
+			content = ""
+		}
+		if text, ok := content.(string); !ok {
+			out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Any(content)))
+		} else if text != "" || len(toolCalls) == 0 {
+			out = append(out, easyMessage(m.Role, components.CreateEasyInputMessageContentUnion2Str(text)))
+		}
+		for _, call := range toolCalls {
+			args, err := chatToolArguments(call)
+			if err != nil {
+				return nil, err
 			}
-			out = append(out, components.CreateInputsUnion1FunctionCallItem(components.FunctionCallItem{ID: callKey(call), CallID: call.CallID, Name: call.Name, Arguments: args, Type: components.FunctionCallItemTypeFunctionCall}))
+			callID := call.CallID
+			if callID == "" {
+				callID = call.ID
+			}
+			out = append(out, components.CreateInputsUnion1FunctionCallItem(components.FunctionCallItem{ID: callKey(call), CallID: callID, Name: call.Name, Arguments: args, Status: components.ToolCallStatusCompleted.ToPointer(), Type: components.FunctionCallItemTypeFunctionCall}))
 		}
 	}
 	return out, nil
+}
+
+// chatToolArguments returns a call's arguments as a JSON string. Arguments that
+// are already serialized are forwarded unchanged.
+func chatToolArguments(call ParsedToolCall) (string, error) {
+	if call.RawArgs != "" || call.Arguments == nil {
+		return call.RawArgs, nil
+	}
+	if s, ok := call.Arguments.(string); ok {
+		return s, nil
+	}
+	b, err := json.Marshal(call.Arguments)
+	if err != nil {
+		return "", fmt.Errorf("marshal chat tool arguments for %q: %w", call.Name, err)
+	}
+	return string(b), nil
 }
 
 // contentToStringWithError encodes a tool/message content value to the string

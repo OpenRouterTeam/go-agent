@@ -1,11 +1,15 @@
 package agent
 
+// ToolEventBroadcaster fans tool execution events out to concurrent consumers.
+// It has the replay semantics of ReusableStream.
 type ToolEventBroadcaster struct {
 	stream *ReusableStream[ToolStreamEvent]
 }
 
-func NewToolEventBroadcaster() *ToolEventBroadcaster {
-	return &ToolEventBroadcaster{stream: NewReusableStream[ToolStreamEvent]()}
+// NewToolEventBroadcaster creates a broadcaster. It replays the full event
+// history to late consumers unless WithStreamReplay says otherwise.
+func NewToolEventBroadcaster(opts ...ReusableStreamOption) *ToolEventBroadcaster {
+	return &ToolEventBroadcaster{stream: NewReusableStream[ToolStreamEvent](opts...)}
 }
 func (b *ToolEventBroadcaster) Push(event ToolStreamEvent) { b.stream.Push(event) }
 func (b *ToolEventBroadcaster) Complete()                  { b.stream.Complete(nil) }
